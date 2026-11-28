@@ -30,7 +30,7 @@ function fixture(){
  const repo={
   getContext:async()=>context, getEntitlements:async()=>rights,
   getOffer:async()=>({...context,media_id:photo,media_signature:'lounge_close_sitting_dress_front',panel_id:-10,sku:'photo'}),
-  findByClient:async()=>saved??null,redeemFreeFeature:async()=>({available:false}),claimCreation:async()=>false,
+  findByClient:async()=>saved??null,findFreeFeature:async()=>null,redeemFreeFeature:async()=>({available:false}),claimCreation:async()=>false,
   createOrGet:async(_u:string,_c:string,fingerprint:string,quote:WebCommerceQuote,provider:string)=>{saved={purchase_id:'44444444-4444-4444-8444-444444444444',quote,provider,chat_id:100,payment_token:'invoice',status:'created',fingerprint,created_at:'2026-10-28T00:00:00Z',updated_at:'2026-10-28T00:00:00Z'} as WebPurchase;return {purchase:saved,created:true};},
   getOwned:async()=>saved,
   videos:{context:async()=>({video:{video_id:video,bucket_name:'private-video',storage_path:'synthetic.mp4',requested_photo_uuid:photo,source_photo_uuid:photo,media_signature:'lounge_close_standing_dress_front',source_photo_bucket_name:'media_bucket',source_photo_storage_path:'synthetic.jpg'},full_active:false,video_pass_active:false,scene_active:true,panel_delivered:false})},
@@ -106,7 +106,7 @@ test('Web video routes authenticate and reject caller-controlled account, video 
  registerWebCommerceRoutes(app,{authenticator:{async verify(header){if(header!=='Bearer valid')throw new WebError(401,'unauthorized');return {auth_user_id:'auth',is_anonymous:false,display_name:null,locale:null};}},repository:{resolveIdentity:async()=> 'u0000001'} as unknown as WebRepositoryContract,commerce:{requestVideo:async(user:string)=>{calls.push(user);return {delivery_id:deliveryId};}} as unknown as InstanceType<typeof WebCommerceService>});
  const url=`/web/chats/${context.chat_code}/media/${photo}/video`;
  assert.equal((await app.inject({method:'POST',url,payload:{client_message_id:'x'}})).statusCode,401);
- assert.equal((await app.inject({method:'POST',url,headers:{authorization:'Bearer valid'},payload:{client_message_id:'x',video_id:video}})).statusCode,400);
+ assert.equal((await app.inject({method:'POST',url,headers:{authorization:'Bearer valid'},payload:{client_message_id:'x',storage_path:'wrong.mp4'}})).statusCode,400);
  const good=await app.inject({method:'POST',url,headers:{authorization:'Bearer valid'},payload:{client_message_id:'x'}});assert.equal(good.statusCode,202);assert.equal(good.headers['cache-control'],'no-store');assert.deepEqual(calls,['u0000001']);
 });
 test('Web photo panel routes enforce bearer, strict action DTO and server-owned panel identity',async(t)=>{

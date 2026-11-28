@@ -2275,6 +2275,11 @@
                       "upgrade"
                     ],
                     "description": "Use upgrade with a configured Full SKU and an active Base. The nominal Base price is subtracted; remaining days are not prorated."
+                  },
+                  "video_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Expected server-selected clip for the displayed photo offer. A changed selection is rejected."
                   }
                 },
                 "required": [
@@ -2288,6 +2293,140 @@
           }
         },
         "description": "Consent and ownership are checked. Client amounts/currency/entitlements are rejected. Same client ID with different purchase data is a conflict. creation_uncertain must be reconciled; retry does not create a second external invoice. video_unlock requires media_id; video_pass optionally accepts media_id for automatic delivery from that photo. Server freezes video_id, scene and panel at checkout. Full upgrade uses subscription_change=upgrade and returns new 30-day access after payment."
+      },
+      "get": {
+        "operationId": "getWebPurchaseByClientId",
+        "summary": "Recover an existing checkout receipt by the original client request ID",
+        "security": [
+          {
+            "supabaseBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Purchase"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or expired Supabase bearer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Payment required; select a configured Web provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Consent required or unsupported login provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Owned resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Bootstrap required or conflicting client_message_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Existing account or dialogue limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal failure without private details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Provider service failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Authentication unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "client_message_id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "description": "Looks up only this authenticated account’s submitted checkout, including durable retry aliases. Unknown IDs return 404. This read never creates a checkout."
       }
     },
     "/web/commerce/purchases/{purchase_id}": {
@@ -3042,6 +3181,11 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128
+                  },
+                  "video_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Expected server-selected clip for the displayed photo offer. A changed selection is rejected."
                   }
                 }
               }
@@ -5682,6 +5826,10 @@
               "string",
               "null"
             ]
+          },
+          "free_available": {
+            "type": "boolean",
+            "description": "Access currently offers a free redemption for this feature."
           }
         },
         "required": [
@@ -6107,7 +6255,7 @@
             "items": {
               "$ref": "#/components/schemas/VideoDelivery"
             },
-            "description": "Unfinished Web deliveries in this chat, including previous scenes. Recover their existing IDs through the access endpoint; never create replacement purchases."
+            "description": "Owned delivery receipts in creation order, including sequential clips attached to the same photo panel."
           }
         },
         "required": [
@@ -6129,7 +6277,9 @@
             "type": "string",
             "enum": [
               "scene_unlock",
-              "fast_scene_skip"
+              "fast_scene_skip",
+              "video_pass",
+              "video_unlock"
             ]
           },
           "operation_id": {
@@ -6141,6 +6291,10 @@
             "enum": [
               "already_entitled"
             ]
+          },
+          "video_delivery_id": {
+            "type": "string",
+            "format": "uuid"
           }
         },
         "required": [
@@ -6195,6 +6349,10 @@
           },
           "delivery": {
             "$ref": "#/components/schemas/VideoDelivery"
+          },
+          "gift_available": {
+            "type": "boolean",
+            "description": "Access authorizes this video request using an existing gift."
           }
         }
       },
@@ -6290,6 +6448,14 @@
               "string",
               "null"
             ]
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Ledger timestamp for historical playback even if the originating panel is unavailable."
           }
         },
         "description": "An owned delivery journal entry. Paired deliveries stay in their existing photo panel; legacy unpaired deliveries remain playable in chat history. Each access issues a fresh signed Storage URL valid for 120 seconds, including after subscription or scene changes. An uncertain initial delivery is not automatically repeated."

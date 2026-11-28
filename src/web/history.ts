@@ -45,7 +45,13 @@ export const WEB_HISTORY_CTE = `WITH history AS (
    (SELECT o.turn_no FROM app_private.web_media_offers o WHERE o.chat_id=d.chat_id AND o.panel_id=d.photo_message_id LIMIT 1),0),
   d.delivered_at,'video',d.video_id::text,d.delivery_id::text,NULL,NULL
  FROM app_private.video_deliveries d WHERE d.chat_id=$1 AND d.status='delivered' AND d.delivered_at IS NOT NULL
-  AND d.requested_photo_uuid IS NULL
+  AND (d.source='telegram' OR d.requested_photo_uuid IS NULL OR NOT EXISTS (
+    SELECT 1 FROM app_private.web_media_offers panel
+    JOIN public.chat_messages anchor ON anchor.chat_id=panel.chat_id AND anchor.scene_session_id=panel.scene_session_id
+     AND anchor.payload_json->>'uuid'=panel.media_id::text AND anchor.payload_json->>'panel_message_id'=panel.panel_id::text
+     AND anchor.event_type IN ('media.photo.unlocked.free','media.photo.unlocked.paid','media.photo.unlocked.subscription','media.photo.unlocked.scene_pass')
+    WHERE panel.user_id=d.user_id AND panel.chat_id=d.chat_id AND panel.scene_session_id=d.scene_session_id AND panel.panel_id=d.photo_message_id
+  ))
 )`;
 
 /** Same journal projection for every already-owned chat in one SQL statement. */

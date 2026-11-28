@@ -78,6 +78,39 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const full=await service.entitlements(userId);assert.equal(full.full_active,true);assert.ok(Date.parse(full.subscription_until!)-Date.now()>29.99*86400000);
   const [count]=await db`SELECT count(*) AS n FROM public.chat_state WHERE user_id=${userId}`;assert.equal(Number(count!.n),0);
  });
+ await t.test('receipt lookup recovers a lost checkout acknowledgement using the owner or alias key, with no new order or provider action',async st=>{
+  const [{default:Fastify},{registerWebCommerceRoutes},{WebError}]=await Promise.all([import('fastify'),import('../src/web/commerceRoutes.js'),import('../src/web/types.js')]);
+  const o=await owner(),foreign=await owner(),client=randomUUID(),alias=randomUUID();
+  const ids=await db`SELECT user_id,external_id FROM public.user_identities WHERE user_id IN (${o.userId},${foreign.userId}) AND provider='supabase'`;
+  const authFor=(user:string)=>ids.find(row=>row.user_id===user)!.external_id as string;
+  const app=Fastify();st.after(()=>app.close());
+  registerWebCommerceRoutes(app,{repository:accounts,commerce:service,authenticator:{async verify(header){
+   const auth=header==='Bearer owner'?authFor(o.userId):header==='Bearer foreign'?authFor(foreign.userId):null;
+   if(!auth)throw new WebError(401,'unauthorized');
+   return {auth_user_id:auth,is_anonymous:false,display_name:null,locale:'en'};
+  }}});
+  const url='/web/commerce/purchases',headers={authorization:'Bearer owner'};
+  const read=(key:string,authorization='Bearer owner')=>app.inject({url:url+'?client_message_id='+encodeURIComponent(key),headers:{authorization}});
+  const write=(key:string)=>app.inject({method:'POST',url,headers,payload:{client_message_id:key,sku:'test_base_video',provider:'test_video'}});
+  const providerCreates=st.mock.method(provider,'create');
+  assert.equal((await read(client)).statusCode,404);
+  const created=await write(client);assert.equal(created.statusCode,202);
+  const id=created.json().purchase_id;assert.ok(id);assert.equal((await write(alias)).json().purchase_id,id);
+  const before=await repo.getById(id);
+  for(const key of [alias,client,alias]){
+   const result=await read(key);assert.equal(result.statusCode,200);assert.equal(result.headers['cache-control'],'no-store');
+   assertWebContract('Purchase',result.json());assert.equal(result.json().purchase_id,id);assert.equal(result.json().status,'pending');
+  }
+  assert.equal((await read(client,'Bearer foreign')).statusCode,404);
+  assert.equal((await read(alias,'Bearer foreign')).statusCode,404);
+  assert.equal((await app.inject({url:url+'?client_message_id='+alias})).statusCode,401);
+  assert.equal((await app.inject({url,headers})).statusCode,400);
+  assert.equal((await app.inject({url:url+'?client_message_id='+alias+'&user_id='+o.userId,headers})).statusCode,400);
+  assert.equal((await repo.getById(id))!.updated_at,before!.updated_at);
+  const [count]=await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`;assert.equal(count!.n,1);
+  assert.equal(providerCreates.mock.callCount(),1);
+  await paid(id);assert.equal((await read(alias)).json().status,'fulfilled');
+ });
  await t.test('photo panels preserve native ordering, five-photo limit, locked offers, entitlements and idempotent navigation',async()=>{
   const o=await owner(),foreign=await owner(),signature='panel-'+randomUUID(),common=new MediaCommerceRepository(db);
   const ids=Array.from({length:6},()=>randomUUID());
@@ -160,6 +193,92 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const next='video-web-'+randomUUID();await db`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i) VALUES(${o.chatId},${next},'roleplay',1)`;await db`UPDATE public.chat_state SET active_scene_session_id=${next} WHERE chat_id=${o.chatId}`;
   const [ctx]=await db`SELECT public.media_video_context(${o.chatId},${next},1,${m.signature},${m.panel}) AS value`;assert.equal(ctx!.value.video_pass_active,false);
  });
+ await t.test('a gift VideoPass works from the scene menu before a photo is opened and replays after the plan disappears',async()=>{
+  const o=await owner(),id=randomUUID(),loc='menu'+id.replaceAll('-',''),signature=loc+'_close_sitting_dress_front';
+  await db`UPDATE public.chat_scene_sessions SET entry_scene_start_hint_json=${db.json({location:loc,pose:'sitting',clothes:'dress',partner_position:'front'})} WHERE chat_id=${o.chatId}`;
+  await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status) VALUES(1,${id},${signature},'fixture',${id+'.png'},'ready')`;
+  await db`INSERT INTO public.video_catalog(character_i,media_signature,source_photo_uuid,storage_path,status) VALUES(1,${signature},${id},${id+'.mp4'},'ready')`;
+  await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1,"free_video_unlocks":1}' WHERE user_id=${o.userId}`;
+  assert.equal((await service.catalog(o.userId,o.code)).products.find(p=>p.sku==='test_video_pass')?.free_available,true);
+  const input={client_message_id:randomUUID(),sku:'test_video_pass',chat_code:o.code,provider:'test_video'};
+  const results=await Promise.all([service.purchase(o.userId,input),service.purchase(o.userId,input)]);
+  assert.deepEqual(results[0],{available:true,fulfilled:true,feature_key:'video_pass'});assert.deepEqual(results[1],results[0]);
+  assert.deepEqual(await service.purchase(o.userId,input),results[0]);
+  assert.equal((await service.catalog(o.userId,o.code)).products.some(p=>p.sku==='test_video_pass'),false);
+  await assert.rejects(service.purchase(o.userId,{...input,sku:'test_scene_unlock'}),{code:'idempotency_conflict'});
+  const [rights]=await db`SELECT * FROM app_private.scene_entitlements(${o.chatId},${o.scene})`;
+  assert.equal(rights!.video_pass_active,true);assert.equal(rights!.scene_access_active,true);
+  const [row]=await db`SELECT entitlements_jsonb FROM public.users WHERE user_id=${o.userId}`;
+  assert.deepEqual(row!.entitlements_jsonb,{free_video_passes:0,free_video_unlocks:1});
+  for(const [n] of [await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`,
+   await db`SELECT count(*)::int AS n FROM app_private.video_deliveries WHERE user_id=${o.userId}`])assert.equal(n!.n,0);
+ });
+ await t.test('matching video gift supersedes checkout and duplicate commands share one debit and receipt',async()=>{
+  const o=await owner(),m=await media(o);
+  await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1,"free_video_unlocks":1}' WHERE user_id=${o.userId}`;
+  const input={client_message_id:randomUUID(),chat_code:o.code,sku:'test_video_unlock',media_id:m.id,video_id:m.vid,provider:'test_video'};
+  const [one,two]=await Promise.all([service.purchase(o.userId,input),service.purchase(o.userId,input)]);
+  assert.ok('video_delivery_id' in one&&one.video_delivery_id);assert.equal('purchase_id' in one,false);assert.deepEqual(two,one);
+  assert.deepEqual(await service.purchase(o.userId,input),one);
+  const [row]=await db`SELECT entitlements_jsonb FROM public.users WHERE user_id=${o.userId}`;
+  assert.deepEqual(row!.entitlements_jsonb,{free_video_passes:1,free_video_unlocks:0});
+  const [count]=await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`;assert.equal(count!.n,0);
+  await assert.rejects(service.purchase(o.userId,{...input,video_id:randomUUID()}),{code:'idempotency_conflict'});
+  const [receipt]=await db`SELECT t.action_kind,t.status,t.payload_json FROM public.interaction_tokens t JOIN app_private.video_deliveries d ON d.payment_token=t.token WHERE d.user_id=${o.userId}`;
+  assert.equal(receipt!.action_kind,'free_video_unlock');assert.equal(receipt!.status,'fulfilled');assert.equal(receipt!.payload_json.video_id,m.vid);
+ });
+ await t.test('gift pass and Full deliver distinct clips in one panel, recover both receipts and hide the paired photo until reveal',async()=>{
+  for(const mode of ['gift_pass','full']){
+   const o=await owner(),m=await media(o),paired=randomUUID(),second=randomUUID();
+   await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status) VALUES(1,${paired},${m.signature},'fixture',${paired+'.png'},'ready')`;
+   await db`INSERT INTO public.video_catalog(video_id,character_i,media_signature,source_photo_uuid,storage_path,status) VALUES(${second},1,${m.signature},${paired},${second+'.mp4'},'ready')`;
+   if(mode==='full')await db`UPDATE public.users SET subscription_sku='test_full_video',subscription_tier_sku='test_full_video',subscription_tier='full',subscription_until=now()+interval '1 day' WHERE user_id=${o.userId}`;
+   else await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1}' WHERE user_id=${o.userId}`;
+   const before=await service.videoAvailability(o.userId,o.code,m.id);
+   assert.equal(before.video_id,m.vid);assert.equal(before.gift_available,mode==='gift_pass');
+   const firstKey=randomUUID();
+   const [first,retry]=await Promise.all([service.requestVideo(o.userId,o.code,m.id,firstKey,m.vid),service.requestVideo(o.userId,o.code,m.id,firstKey,m.vid)]);
+   assert.equal(retry.delivery_id,first.delivery_id);
+   assert.equal((await service.videoAvailability(o.userId,o.code,m.id)).animation_available,false);
+   await db`UPDATE app_private.video_deliveries SET eligible_at=now()-interval '1 second' WHERE delivery_id=${first.delivery_id}`;
+   await service.videoAccess(o.userId,first.delivery_id);
+   const next=await service.videoAvailability(o.userId,o.code,m.id);assert.equal(next.animation_available,true);assert.equal(next.video_id,second);
+   const galleryPhoto=(await service.gallery(o.userId,o.code)).media.find(photo=>photo.media_id===m.id);
+   assert.ok(galleryPhoto&&'animation_available' in galleryPhoto&&galleryPhoto.animation_available);
+   await assert.rejects(service.requestVideo(o.userId,o.code,m.id,randomUUID(),m.vid),{code:'stale_video_offer'});
+   const delivery=await service.requestVideo(o.userId,o.code,m.id,randomUUID(),second);
+   assert.notEqual(delivery.delivery_id,first.delivery_id);assert.equal(delivery.same_photo,false);assert.equal(delivery.source_photo_uuid,null);assert.equal(delivery.source_photo_url,null);
+   assert.equal((await service.videoAccess(o.userId,delivery.delivery_id)).source_photo_url,null);
+   await db`UPDATE app_private.video_deliveries SET source_photo_reveal_at=now()-interval '1 second' WHERE delivery_id=${delivery.delivery_id}`;
+   const revealed=await service.videoAccess(o.userId,delivery.delivery_id);assert.equal(revealed.status,'queued');assert.equal(revealed.source_photo_uuid,paired);assert.ok(revealed.source_photo_url?.includes(paired));assert.equal('video_url' in revealed,false);
+   await db`UPDATE app_private.video_deliveries SET eligible_at=now()-interval '1 second' WHERE delivery_id=${delivery.delivery_id}`;
+   if(mode==='full'){
+    // Loss of the Gateway process after claiming must not strand this Web receipt.
+    await db`SELECT public.media_claim_video_delivery(${delivery.delivery_id},${randomUUID()})`;
+    assert.equal((await service.videoAccess(o.userId,delivery.delivery_id)).status,'sending');
+    await db`UPDATE app_private.video_deliveries SET updated_at=now()-interval '3 minutes' WHERE delivery_id=${delivery.delivery_id}`;
+   }
+   assert.equal((await service.videoAccess(o.userId,delivery.delivery_id)).status,'delivered');
+   assert.equal((await service.videoAvailability(o.userId,o.code,m.id)).animation_available,false);
+   await assert.rejects(service.requestVideo(o.userId,o.code,m.id,randomUUID(),second),{code:'video_unavailable'});
+   assert.deepEqual((await service.gallery(o.userId,o.code)).video_deliveries.map(d=>d.video_id),[m.vid,second]);
+   const [photos]=await db`SELECT count(*)::int AS n FROM public.chat_messages WHERE chat_id=${o.chatId} AND event_type LIKE 'media.photo.unlocked.%'`;
+   assert.equal(photos!.n,1);
+   assert.equal((await service.videoAccess(o.userId,first.delivery_id)).status,'delivered');
+   if(mode==='full'){
+    await db`UPDATE app_private.web_media_offers SET panel_id=panel_id-1000000 WHERE chat_id=${o.chatId}`;
+    const orphaned=await accounts.history(o.userId,o.code);
+    assert.deepEqual(orphaned.messages.filter(message=>message.media_kind==='video').map(message=>message.video_delivery_id),[first.delivery_id,delivery.delivery_id]);
+    assert.equal((await service.gallery(o.userId,o.code)).video_deliveries.length,2);
+   }
+   const [payments]=await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`;assert.equal(payments!.n,0);
+  }
+ });
+ if(process.env.MP_VIDEO_BROWSER==='1')await t.test('Chromium plays two Web deliveries through HTTP Gateway and PostgreSQL, including a retried request and refresh',async()=>{
+  const o=await owner(),m=await media(o);
+  const browser=await import(new URL('./support/webVideoBrowser.mjs',import.meta.url).href);
+  await browser.run({db,accounts,decisions,providers:service.providers,o,m});
+ });
  await t.test('paid scene upgrade freezes its independent RUB quote across retry, config and scene changes',async()=>{
   const o=await owner();await media(o);
   const catalog=await service.catalog(o.userId,o.code);
@@ -196,6 +315,22 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    assert.equal(passes!.n,0);assert.equal((await repo.getById(p.purchase_id))!.quote.amount,'167');
   }finally{plan.scene_unlock_upgrade=saved;}
  });
+ await t.test('failed and expired confirmations grant nothing and late pending notifications never reopen the checkout',async()=>{
+  for(const terminal of ['failed','expired']){
+   const o=await owner(),m=await media(o),p=await buy(o,'test_video_unlock',{media_id:m.id});
+   const purchase=await repo.getById(p.purchase_id),amount=purchase!.quote.amount;
+   const notification={provider:'test_video',order_id:p.purchase_id,external_payment_id:'external-'+p.purchase_id,external_invoice_id:null,
+    price_currency:'RUB',price_amount:amount,pay_amount:amount,paid_amount:'0'};
+   const notify=(status:string)=>service.notification('test_video',JSON.stringify({...notification,status}),undefined);
+   assert.equal((await service.status(o.userId,p.purchase_id)).status,'pending');
+   assert.equal((await notify(terminal)).status,terminal);
+   assert.equal((await notify('pending')).status,terminal);assert.equal((await notify(terminal)).status,terminal);
+   await assert.rejects(notify('paid'),{code:'insufficient_provider_payment'});
+   const status=await service.status(o.userId,p.purchase_id);
+   assert.equal(status.status,terminal);assert.equal(status.video_delivery_id,null);
+   const [row]=await db`SELECT count(*)::int AS n FROM app_private.video_deliveries WHERE user_id=${o.userId}`;assert.equal(row!.n,0);
+  }
+ });
  await t.test('temporary delivery failure preserves confirmed VideoPass rights while fulfillment retries the same snapshot',async(st)=>{
   const o=await owner(),m=await media(o),p=await buy(o,'test_video_pass',{media_id:m.id});
   const fail=st.mock.method(access,'prepare',async()=>{throw Error('fixture: delivery unavailable');});
@@ -217,6 +352,9 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   await paid(first.purchase_id);await paid(second.purchase_id);
   const status=await service.status(o.userId,second.purchase_id);assert.equal(status.review_required,true);assert.equal(status.video_delivery_id,null);
   assert.equal((await repo.getById(second.purchase_id))!.error_code,'duplicate_payment_requires_review');
+  await paid(second.purchase_id);assert.equal((await service.status(o.userId,second.purchase_id)).review_required,true);
+  await repo.bindCheckout(second.purchase_id,{external_id:'external-'+second.purchase_id,external_kind:'payment',checkout_url:'https://example.invalid/pay',expires_at:null});
+  assert.equal((await service.status(o.userId,second.purchase_id)).review_required,true);
   assert.equal((await repo.pendingFulfillments()).some(p=>p.purchase_id===second.purchase_id),false);
   const [count]=await db`SELECT count(*)::integer AS n FROM app_private.video_deliveries WHERE chat_id=${o.chatId}`;assert.equal(count!.n,1);
   assert.equal((await service.videoAvailability(o.userId,o.code,m.id)).video_pass_active,true);
@@ -263,6 +401,9 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const input={client_message_id:randomUUID(),chat_code:o.code,sku:'test_video_unlock',media_id:m.id,provider:'nowpayments'};
   const first=await commerce.purchase(o.userId,input);assert.ok('purchase_id' in first);const id=first.purchase_id;
   assert.equal((await commerce.status(o.userId,id)).status,'pending');assert.equal((await commerce.purchase(o.userId,input) as {purchase_id:string}).purchase_id,id);assert.equal(creations,1);
+  const explicit={...input,client_message_id:randomUUID(),video_id:m.vid};
+  const same=await commerce.purchase(o.userId,explicit);assert.ok('purchase_id' in same);assert.equal(same.purchase_id,id);assert.equal(creations,1);
+  await assert.rejects(commerce.purchase(o.userId,{...explicit,video_id:randomUUID()}),{code:'idempotency_conflict'});
   const quote=(await repo.getById(id))!.quote;
   const notification={order_id:id,invoice_id:invoiceId,payment_id:paymentId,payment_status:'finished',price_amount:quote.amount,price_currency:'rub',pay_amount:'0.001',actually_paid:'0.001',pay_currency:'btc'};
   const raw=JSON.stringify(notification),signature=createHmac('sha512',ipnSecret).update(canonicalNowPaymentsJson(notification)).digest('hex');

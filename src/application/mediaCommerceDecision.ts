@@ -364,6 +364,9 @@ export class MediaCommerceDecisionService {
       ...subscriptions.map(p => ({...base(p),kind:'subscription' as const,subscription_days:p.days,subscription_tier:p.tier ?? 'base'})),
       ...photos.map(p => ({...base(p),kind:'photo' as const})),
       ...actions.map(p => ({...base(p),kind:'feature' as const,feature_key:p.feature_key,
+        ...(p.feature_key==='video_pass'||p.feature_key==='video_unlock' ? {
+          free_available:Boolean(offer?.available && (p.feature_key==='video_pass'?offer.free_video_passes:offer.free_video_unlocks)>0),
+        } : {}),
         ...(['scene_unlock','video_pass'].includes(p.feature_key) ? {duration_days:config.SCENE_ACCESS_DAYS,scene_session_id:scene?.scene_session_id??undefined,
           grant_cycle:(p.feature_key==='video_pass' ? offer?.video_pass_payment_token : scene?.scene_access_payment_token) ?? null} : {}),
         ...(p.feature_key === 'video_pass' && pass ? {

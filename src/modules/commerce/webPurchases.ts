@@ -6,9 +6,9 @@ import type {WebProductPlan,WebPurchase,WebCommerceQuote} from '../../web/commer
 import {PaymentProviderRegistry,ProviderError,type ProviderCreateInput,type ProviderPayment} from '../../payments/providers.js';
 import {eligibleWebUpgrade} from '../access/webUpgradeEligibility.js';
 import type {PublicPurchase} from '../../web/commercePresentation.js';
-export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;subscription_change?:'upgrade'|'renew'};
+export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew'};
 
-export async function buildWebQuote(repository:WebCommerceRepository,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,userId:string,input:{chat_code?:string;sku:string;media_id?:string;subscription_change?:'upgrade'|'renew'}):Promise<WebCommerceQuote>{
+export async function buildWebQuote(repository:WebCommerceRepository,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,userId:string,input:{chat_code?:string;sku:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew'}):Promise<WebCommerceQuote>{
   const context=input.chat_code?await repository.getContext(userId,input.chat_code):{chat_id:null,chat_code:null,character_i:null,scene_session_id:null,turn_no:0,scene_turn_no:null,scene_mode:null};
   if (!input.chat_code && config.MEDIA_ACTION_PLANS_JSON.some(item=>item.sku===input.sku && item.feature_key==='video_pass')) throw new WebError(400,'chat_required');
   const plan=(await plans(userId,context.chat_id)).find(x=>x.sku===input.sku);
@@ -16,6 +16,7 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
   if(plan.kind!=='subscription'&&!input.chat_code)throw new WebError(400,'chat_required');
   if(plan.kind==='feature'&&!['scene_unlock','fast_scene_skip','video_unlock','video_pass'].includes(plan.feature_key??''))throw new WebError(409,'unsupported_feature');
   const videoFeature=plan.feature_key==='video_unlock'||plan.feature_key==='video_pass';
+  if(input.video_id&&(!videoFeature||!input.media_id))throw new WebError(400,'unexpected_video_id');
   if((videoFeature||plan.subscription_tier==='full')&&!config.MEDIA_VIDEO_ENABLED)throw new WebError(409,'video_disabled');
   if(plan.amount_rub==null&&plan.kind==='subscription')throw new WebError(409,'web_price_unavailable');
   const quote:WebCommerceQuote={...context,sku:plan.sku,kind:plan.kind,title:plan.title,description:plan.description,amount:plan.amount_rub==null?'0':String(plan.amount_rub),currency:'RUB',amount_xtr:plan.amount_xtr,subscription_days:plan.subscription_days,feature_key:plan.feature_key,payload:{promo_key:plan.promo_key,original_amount_rub:plan.original_amount_rub,web_price_available:plan.amount_rub!=null}};
@@ -47,7 +48,8 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
     const offer=await repository.getOffer(userId,input.chat_code!,input.media_id);
     if(!offer)throw new WebError(404,'media_offer_not_found');
     const access=await repository.videos.context(offer);
-    if(!access.video||access.panel_delivered||access.delivery||!access.scene_active)throw new WebError(409,'video_unavailable');
+    if(!access.video||!access.scene_active)throw new WebError(409,'video_unavailable');
+    if(input.video_id&&input.video_id!==access.video.video_id)throw new WebError(409,'stale_video_offer');
     if(access.full_active||access.video_pass_active)throw new WebError(409,'video_already_available');
     Object.assign(quote,{video_id:access.video.video_id,media_id:offer.media_id,requested_photo_uuid:access.video.requested_photo_uuid,
      source_photo_uuid:access.video.source_photo_uuid,video_media_signature:access.video.media_signature,media_signature:offer.media_signature,panel_id:offer.panel_id,turn_no:offer.turn_no,scene_turn_no:offer.scene_turn_no});
@@ -57,6 +59,7 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
  }
 
 export function purchaseFingerprint(input:PurchaseInput,quote?:WebCommerceQuote){return createHash('sha256').update(JSON.stringify({chat_code:input.chat_code,sku:input.sku,provider:input.provider,media_id:input.media_id??null,
+  ...(!quote&&input.video_id?{video_id:input.video_id}:{}),
   ...(quote?.payload?.purchase_variant ? {purchase_variant:quote.payload.purchase_variant,scene_session_id:quote.scene_session_id} : {}),
   ...(quote?.payload?.grant_cycle ? {grant_cycle:quote.payload.grant_cycle,scene_session_id:quote.scene_session_id} : {}),
   ...(input.subscription_change==='upgrade'?{subscription_change:'upgrade'}:{})})).digest('hex');}
@@ -98,19 +101,30 @@ export async function notification(repository:WebCommerceRepository,providers:Pa
 export async function purchase(repository:WebCommerceRepository,providers:PaymentProviderRegistry,consent:(userId:string)=>Promise<void>,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,allowedProviders:(userId:string)=>Promise<string[]>,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,input:PurchaseInput){
   await consent(userId);
   const old=await repository.findByClient(userId,input.client_message_id);
-  if(old){if(old.fingerprint!==purchaseFingerprint(input,old.quote))throw new WebError(409,'idempotency_conflict');if(old.status==='created')await createCheckout(repository,providers,old);return publicPurchase(await recover(repository,await repository.getOwned(userId,old.purchase_id)));}
-  const quote=await buildWebQuote(repository,plans,userId,input);
-  const fingerprint=purchaseFingerprint(input,quote);
-  if(quote.kind==='photo'&&quote.media_id){const free=await repository.unlockFree(userId,input.chat_code!,quote.media_id,quote);if(free.unlocked)return free;}
-  if(quote.kind==='feature'){const free=await repository.redeemFreeFeature(userId,quote,input.client_message_id);if(free.available)return free;}
-  if(!input.provider)throw new WebError(402,'payment_required');
-  if(quote.amount==='0')throw new WebError(409,'web_price_unavailable');
-  if(!(await allowedProviders(userId)).includes(input.provider))throw new WebError(400,'payment_method_unavailable');
-  const provider=providers.get(input.provider,'web');
-  const result=await repository.createOrGet(userId,input.client_message_id,fingerprint,quote,provider.id);
-  const p=result.purchase;
-  await createCheckout(repository,providers,p);
-  return publicPurchase(await repository.getOwned(userId,p.purchase_id));
+  if(old){if(old.fingerprint!==purchaseFingerprint(input,old.quote)||(input.video_id&&input.video_id!==old.quote.video_id))throw new WebError(409,'idempotency_conflict');if(old.status==='created')await createCheckout(repository,providers,old);return publicPurchase(await recover(repository,await repository.getOwned(userId,old.purchase_id)));}
+  const identity=purchaseFingerprint(input);
+  const receipt=()=>repository.findFreeFeature(userId,input.client_message_id,identity);
+  const previous=await receipt();
+  if(previous)return previous;
+  try{
+   const quote=await buildWebQuote(repository,plans,userId,input);
+   const fingerprint=purchaseFingerprint(input,quote);
+   if(quote.kind==='photo'&&quote.media_id){const free=await repository.unlockFree(userId,input.chat_code!,quote.media_id,quote);if(free.unlocked)return free;}
+   if(quote.kind==='feature'){const free=await repository.redeemFreeFeature(userId,quote,input.client_message_id,identity);if(free.available)return free;}
+   if(!input.provider)throw new WebError(402,'payment_required');
+   if(quote.amount==='0')throw new WebError(409,'web_price_unavailable');
+   if(!(await allowedProviders(userId)).includes(input.provider))throw new WebError(400,'payment_method_unavailable');
+   const provider=providers.get(input.provider,'web');
+   const result=await repository.createOrGet(userId,input.client_message_id,fingerprint,quote,provider.id);
+   const p=result.purchase;
+   await createCheckout(repository,providers,p);
+   return publicPurchase(await repository.getOwned(userId,p.purchase_id));
+  }catch(error){
+   // Another tab may have redeemed this command after the first receipt lookup.
+   const concurrent=await receipt();
+   if(concurrent)return concurrent;
+   throw error;
+  }
  }
 
 export async function status(repository:WebCommerceRepository,providers:PaymentProviderRegistry,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,id:string){

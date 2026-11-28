@@ -326,6 +326,9 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
     assert.equal(secondDone.needs_source_photo_reveal,false);
     const [table]=await db`SELECT count(*)::int AS n FROM app_private.video_deliveries WHERE chat_id=${f.chatId} AND photo_message_id=${f.panel} AND status='delivered'`;
     assert.equal(table!.n,2);
+    const [chat]=await db`SELECT chat_code FROM public.chat_state WHERE chat_id=${f.chatId}`;
+    const webHistory=await accounts.history(f.userId,chat!.chat_code);
+    assert.deepEqual(webHistory.messages.filter(message=>message.media_kind==='video').map(message=>message.video_delivery_id),[first.delivery_id,next.delivery_id]);
     const navigation=secondDone.panel_navigation_row??[];
     assert.equal(navigation.length,3);
     assert.equal(navigation[1]!.text,'3/3','both clips stay in the panel history with one page counter');

@@ -22,7 +22,7 @@ export class WebCommerceService {
  readonly notification: (providerId:string,raw:string,signature:string|undefined)=>ReturnType<typeof notification>;
  readonly purchase: (userId:string,input:PurchaseInput)=>ReturnType<typeof purchase>;
  readonly status: (userId:string,id:string)=>ReturnType<typeof status>;
- readonly requestVideo: (userId:string,code:string,mediaId:string,clientId:string)=>ReturnType<typeof requestVideo>;
+ readonly requestVideo: (userId:string,code:string,mediaId:string,clientId:string,expectedVideoId?:string)=>ReturnType<typeof requestVideo>;
  readonly publicPurchase=publicPurchase;
  constructor(readonly repository:WebCommerceRepository, readonly providers:PaymentProviderRegistry, readonly decisions:MediaCommerceDecisionService, readonly accounts:WebRepositoryContract, readonly localization:(Pick<LocalizationService,'getNamespace'|'getTelegramCopy'|'getPaymentMethods'>&Partial<Pick<LocalizationService,'getExactNamespace'>>)|null=null) {
   this.quote=buildWebQuote.bind(null,repository,this.plans.bind(this));
@@ -61,15 +61,24 @@ export class WebCommerceService {
  }
  private async consent(userId:string){const p=await this.accounts.getMe(userId);if(!p.age_confirmed_at||!p.terms_accepted_at)throw new WebError(403,'consent_required');}
  async catalog(userId:string,code?:string){
-  let chatId:number|null=null;
-  if(code) chatId=(await this.repository.getContext(userId,code)).chat_id;
+  const context=code?await this.repository.getContext(userId,code):null;
+  const chatId=context?.chat_id??null;
   const plans=await this.plans(userId,chatId);
   const rights=await this.repository.getEntitlements(userId);
   const providers=await this.allowedProviders(userId);
   return {products:plans.map(p=>{
    const upgrade=p.subscription_tier==='full'?eligibleWebUpgrade(p,rights):null;
-   return {sku:p.sku,kind:p.kind,title:p.title,description:p.description,price:p.amount_rub==null?null:{amount:String(p.amount_rub),currency:'RUB'},original_price:p.original_amount_rub==null?null:{amount:String(p.original_amount_rub),currency:'RUB'},promo_key:p.promo_key,subscription_days:p.subscription_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,purchase_variant:p.purchase_variant,scene_session_id:p.scene_session_id,discount_percent:p.discount_percent,requires_chat:p.kind!=='subscription',upgrade:upgrade&&upgrade.amount_rub!=null&&upgrade.amount_rub>0?{subscription_change:'upgrade',base_sku:upgrade.base_sku,price:{amount:String(upgrade.amount_rub),currency:'RUB'},days:30}:null,providers:p.amount_rub==null?[]:providers};
+   const free=p.free_available??Boolean(context?.scene_session_id&&(
+    (p.feature_key==='scene_unlock'&&Number(rights.balances?.free_scene_unlocks)>0)||
+    (p.feature_key==='fast_scene_skip'&&context.scene_mode==='fast'&&Number(rights.balances?.free_fast_scene_skips)>0)
+   ));
+   return {...(p.kind==='feature'?{free_available:free}:{}),sku:p.sku,kind:p.kind,title:p.title,description:p.description,price:p.amount_rub==null?null:{amount:String(p.amount_rub),currency:'RUB'},original_price:p.original_amount_rub==null?null:{amount:String(p.original_amount_rub),currency:'RUB'},promo_key:p.promo_key,subscription_days:p.subscription_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,purchase_variant:p.purchase_variant,scene_session_id:p.scene_session_id??(p.kind==='feature'?context?.scene_session_id??undefined:undefined),discount_percent:p.discount_percent,requires_chat:p.kind!=='subscription',upgrade:upgrade&&upgrade.amount_rub!=null&&upgrade.amount_rub>0?{subscription_change:'upgrade',base_sku:upgrade.base_sku,price:{amount:String(upgrade.amount_rub),currency:'RUB'},days:30}:null,providers:p.amount_rub==null?[]:providers};
   }),providers,pricing_requires_chat:chatId==null};
+ }
+ async receiptByClient(userId:string,clientId:string){
+  const purchase=await this.repository.findByClient(userId,clientId);
+  if(!purchase)throw new WebError(404,'purchase_not_found');
+  return this.publicPurchase(purchase);
  }
  entitlements(userId:string){return this.repository.getEntitlements(userId);}
  async photoPanel(userId:string,code:string,mediaId:string,current?:string){
@@ -89,7 +98,7 @@ export class WebCommerceService {
    const state=states.get(media.media_id);
    if(!state)return {...media,animation_available:false};
    const delivery=state.delivery?.source==='web'?state.delivery:null;
-   return {...media,animation_available:Boolean(state.video&&state.scene_active&&!state.panel_delivered&&!state.delivery),video_access:state.full_active?'full':state.video_pass_active?'video_pass':null,...(delivery?{video_delivery_id:delivery.delivery_id,video_delivery_status:delivery.status,ready_at:this.repository.videos.publicDelivery(delivery).ready_at}:{})};
+   return {...media,animation_available:Boolean(state.video&&state.scene_active),video_access:state.full_active?'full':state.video_pass_active?'video_pass':null,...(delivery?{video_delivery_id:delivery.delivery_id,video_delivery_status:delivery.status,ready_at:this.repository.videos.publicDelivery(delivery).ready_at}:{})};
   })};
  }
  async videoAvailability(userId:string,code:string,mediaId:string){
@@ -97,7 +106,7 @@ export class WebCommerceService {
   const offer=await this.repository.getOffer(userId,code,mediaId);
   if(!offer)throw new WebError(404,'media_offer_not_found');
   const state=await this.repository.videos.context(offer);
-  return {media_id:mediaId,animation_available:Boolean(state.video&&state.scene_active&&!state.panel_delivered&&!state.delivery),video_id:state.video?.video_id??null,full_active:state.full_active,video_pass_active:state.video_pass_active,panel_delivered:state.panel_delivered,scene_session_id:offer.scene_session_id,...(state.delivery?.source==='web'?{delivery:this.repository.videos.publicDelivery(state.delivery)}:{})};
+  return {media_id:mediaId,animation_available:Boolean(state.video&&state.scene_active),video_id:state.video?.video_id??null,full_active:state.full_active,video_pass_active:state.video_pass_active,gift_available:Boolean(state.gift_available),panel_delivered:state.panel_delivered,scene_session_id:offer.scene_session_id,...(state.delivery?.source==='web'?{delivery:this.repository.videos.publicDelivery(state.delivery)}:{})};
  }
  async videoAccess(userId:string,id:string){
   await this.consent(userId);

@@ -7,7 +7,7 @@ import {WebError} from '../../web/types.js';
 import type {WebCommerceContext,WebCommerceQuote,WebPurchase,WebMediaOffer} from '../../web/commerceTypes.js';
 export type {WebCommerceContext,WebCommerceQuote,WebPurchase,WebMediaOffer,Purchase} from '../../web/commerceTypes.js';
 import {loadWebCommerceContext} from '../chats/webCommerceContext.js';
-import {getEntitlements,redeemFreeFeature,unlockFree,isUnlocked} from '../access/webEntitlements.js';
+import {getEntitlements,featureToken,findFreeFeature,redeemFreeFeature,unlockFree,isUnlocked} from '../access/webEntitlements.js';
 import {recordOffer,getOffer,getOffers,gallery} from '../media/webMediaRepository.js';
 type DB=Pick<typeof sql,'unsafe'>;
 import { WebVideoAccess } from '../media/webVideoAccess.js';
@@ -26,7 +26,8 @@ export class WebCommerceRepository {
  readonly videos: WebVideoAccess;
  readonly photoPanels:WebPhotoPanels;
   readonly getEntitlements: (userId:string)=>ReturnType<typeof getEntitlements>;
- readonly redeemFreeFeature: (userId:string,quote:WebCommerceQuote,clientId:string)=>ReturnType<typeof redeemFreeFeature>;
+ readonly findFreeFeature:(userId:string,clientId:string,identity:string)=>ReturnType<typeof findFreeFeature>;
+ readonly redeemFreeFeature: (userId:string,quote:WebCommerceQuote,clientId:string,identity:string)=>ReturnType<typeof redeemFreeFeature>;
  readonly unlockFree: (userId:string,code:string,mediaId:string,quote:WebCommerceQuote)=>ReturnType<typeof unlockFree>;
  readonly recordOffer: (userId:string,code:string,offer:{media_id:string;sku:string;media_signature:string;panel_id?:number;scene_session_id?:string|null;turn_no?:number;scene_turn_no?:number|null;price?:{amount:string;currency:string}|null;price_required?:number;debounce_revision?:number})=>ReturnType<typeof recordOffer>;
  readonly getOffer: (userId:string,code:string,mediaId:string)=>ReturnType<typeof getOffer>;
@@ -34,7 +35,8 @@ export class WebCommerceRepository {
  readonly gallery: (userId:string,code:string)=>ReturnType<typeof gallery>;
  constructor(private readonly query:typeof sql=sql,videos?:WebVideoAccess){this.videos=videos??new WebVideoAccess(query);this.photoPanels=new WebPhotoPanels(query);
   this.getEntitlements=getEntitlements.bind(null,query);
-  this.redeemFreeFeature=redeemFreeFeature.bind(null,query);
+  this.findFreeFeature=findFreeFeature.bind(null,query);
+  this.redeemFreeFeature=redeemFreeFeature.bind(null,query,this.videos);
   this.unlockFree=unlockFree.bind(null,query);
   this.recordOffer=recordOffer.bind(null,query);
   this.getOffer=getOffer.bind(null,query);
@@ -55,23 +57,28 @@ export class WebCommerceRepository {
  async getOwned(userId:string,id:string):Promise<WebPurchase>{await this.recoverCreationLeases(userId,id);const row=(await r(this.query,"SELECT * FROM app_private.web_purchases WHERE user_id=$1 AND purchase_id=$2::uuid",[userId,id]))[0];if(!row)throw new WebError(404,'purchase_not_found');return asPurchase(row);}
  async getById(id:string):Promise<WebPurchase|null>{const row=(await r(this.query,"SELECT * FROM app_private.web_purchases WHERE purchase_id=$1::uuid",[id]))[0];return row?asPurchase(row):null;}
  async pendingFulfillments(limit=50):Promise<WebPurchase[]>{await this.recoverCreationLeases();return (await r(this.query,"SELECT * FROM app_private.web_purchases WHERE status IN ('paid','fulfillment_pending') AND COALESCE(error_code,'') NOT IN ('duplicate_payment_requires_review','paid_scene_requires_review') ORDER BY updated_at LIMIT $1",[Math.min(100,Math.max(1,limit))])).map(asPurchase);}
- async findByClient(userId:string,clientId:string):Promise<WebPurchase|null>{const row=(await r(this.query,"SELECT p.* FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token WHERE p.user_id=$1 AND (p.client_id=$2 OR t.payload_json->'web_client_ids' ? $2)",[userId,clientId]))[0];return row?(row.status==='creating'?this.getOwned(userId,row.purchase_id):asPurchase(row)):null;}
+ async findByClient(userId:string,clientId:string):Promise<WebPurchase|null>{const row=(await r(this.query,"SELECT p.* FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token WHERE p.user_id=$1 AND (p.client_id=$2 OR t.payload_json->'web_client_ids' ? $2)",[userId,clientId]))[0];return row?asPurchase(row):null;}
  async getByProviderExternal(provider:string,id:string):Promise<WebPurchase|null>{const row=(await r(this.query,"SELECT * FROM app_private.web_purchases WHERE provider=$1 AND (external_payment_id=$2 OR external_invoice_id=$2)",[provider,id]))[0];return row?asPurchase(row):null;}
 
  async createOrGet(userId:string,clientId:string,fingerprint:string,quote:WebCommerceQuote,provider:string):Promise<{purchase:WebPurchase;created:boolean}>{
   return this.query.begin(async tx=>{
    await r(tx,"SELECT pg_advisory_xact_lock(hashtextextended($1,0))",['web-purchase:'+userId+':'+clientId]);
+   if((await r(tx,"SELECT 1 FROM public.interaction_tokens WHERE token IN ($1,$2) AND payload_json ? 'web_receipt'",
+    [featureToken(userId,clientId),'gift:'+featureToken(userId,clientId)])).length)throw new WebError(409,'free_feature_fulfilled');
    const old=(await r(tx,"SELECT * FROM app_private.web_purchases WHERE user_id=$1 AND client_id=$2",[userId,clientId]))[0];
-   if(old){if(old.fingerprint!==fingerprint||old.provider!==provider)throw new WebError(409,'idempotency_conflict');return {purchase:asPurchase(old),created:false};}
+   if(old){if(old.fingerprint!==fingerprint||old.provider!==provider||old.quote.video_id!==quote.video_id)throw new WebError(409,'idempotency_conflict');return {purchase:asPurchase(old),created:false};}
    const current=quote.chat_code?await loadWebCommerceContext(tx,userId,quote.chat_code,true):null;
    await r(tx,"SELECT user_id FROM public.users WHERE user_id=$1 FOR UPDATE",[userId]);
    if(!(await r(tx,"SELECT 1 FROM public.user_identities WHERE user_id=$1 AND provider='supabase'",[userId])).length)throw new WebError(401,'account_not_found');
    // Recheck durable aliases after the owner lock: another tab may have
    // attached this client ID and fulfilled the checkout while this call waited.
    const alias=(await r(tx,"SELECT p.* FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token WHERE p.user_id=$1 AND (p.client_id=$2 OR t.payload_json->'web_client_ids' ? $2)",[userId,clientId]))[0];
-   if(alias){if(alias.fingerprint!==fingerprint||alias.provider!==provider)throw new WebError(409,'idempotency_conflict');return {purchase:asPurchase(alias),created:false};}
+   if(alias){if(alias.fingerprint!==fingerprint||alias.provider!==provider||alias.quote.video_id!==quote.video_id)throw new WebError(409,'idempotency_conflict');return {purchase:asPurchase(alias),created:false};}
    // Another tab may have created the same checkout while this one waited.
-   const same=(await r(tx,"SELECT * FROM app_private.web_purchases WHERE user_id=$1 AND fingerprint=$2 AND provider=$3 AND status IN ('created','creating','creation_uncertain','pending','paid','fulfillment_pending') ORDER BY created_at LIMIT 1 FOR UPDATE",[userId,fingerprint,provider]))[0];
+   const same=(await r(tx,`SELECT * FROM app_private.web_purchases WHERE user_id=$1 AND fingerprint=$2 AND provider=$3
+    AND ($4::text IS NULL OR (quote->>'video_id'=$4 AND quote->>'scene_session_id'=$5))
+    AND status IN ('created','creating','creation_uncertain','pending','paid','fulfillment_pending') ORDER BY created_at LIMIT 1 FOR UPDATE`,
+    [userId,fingerprint,provider,quote.video_id??null,quote.scene_session_id]))[0];
    if(same){
     await r(tx,"UPDATE public.interaction_tokens SET payload_json=jsonb_set(payload_json,'{web_client_ids}',COALESCE(payload_json->'web_client_ids',jsonb_build_array($2::text))||jsonb_build_array($3::text),true) WHERE token=$1 AND NOT COALESCE(payload_json->'web_client_ids' ? $3,false)",[same.payment_token,same.client_id,clientId]);
     return {purchase:asPurchase(same),created:false};
@@ -89,9 +96,10 @@ export class WebCommerceRepository {
     if(quote.feature_key==='fast_scene_skip'&&current.scene_mode!=='fast')throw new WebError(409,'feature_not_available');
     if(quote.feature_key==='video_unlock'||quote.feature_key==='video_pass'){
      const ctx=await this.videos.context({...current,media_signature:quote.media_signature??'',panel_id:quote.panel_id??0,media_id:quote.requested_photo_uuid??quote.media_id??''},tx);
+     if((quote.feature_key==='video_unlock'&&(credits?.free_video_unlocks??0)>0)||(quote.feature_key==='video_pass'&&(credits?.free_video_passes??0)>0))throw new WebError(409,'free_feature_available');
      if(!ctx.scene_active)throw new WebError(409,'stale_scene');
      if(ctx.full_active||ctx.video_pass_active)throw new WebError(409,'video_already_available');
-     if(quote.video_id&&(!ctx.video||ctx.video.video_id!==quote.video_id||ctx.panel_delivered||ctx.delivery))throw new WebError(409,'stale_video_offer');
+     if(quote.video_id&&(!ctx.video||ctx.video.video_id!==quote.video_id))throw new WebError(409,'stale_video_offer');
      if(quote.feature_key==='video_pass'){
       const offer=await new VideoCommerceRepository(tx as unknown as typeof sql).passOfferContext(current.chat_id,current.scene_session_id,'web');
       if(offer.user_id!==userId || offer.scene_session_id!==quote.scene_session_id || (!quote.video_id&&!offer.available) ||
@@ -131,7 +139,7 @@ export class WebCommerceRepository {
    const p=(await r(tx,"SELECT * FROM app_private.web_purchases WHERE purchase_id=$1::uuid FOR UPDATE",[id]))[0];if(!p)throw new WebError(404,'purchase_not_found');
    const existing=checkout.external_kind==='invoice'?p.external_invoice_id:p.external_payment_id;
    if(existing&&existing!==checkout.external_id)throw new WebError(409,'provider_binding_conflict');
-   await r(tx,"UPDATE app_private.web_purchases SET external_kind=$2,external_invoice_id=CASE WHEN $2='invoice' THEN $3 ELSE external_invoice_id END,external_payment_id=CASE WHEN $2='payment' THEN $3 ELSE external_payment_id END,checkout_url=$4,expires_at=$5::timestamptz,status=CASE WHEN status IN ('created','creating','creation_uncertain') THEN 'pending' ELSE status END,error_code=NULL,updated_at=clock_timestamp() WHERE purchase_id=$1::uuid",[id,checkout.external_kind,checkout.external_id,checkout.checkout_url,checkout.expires_at]);
+   await r(tx,"UPDATE app_private.web_purchases SET external_kind=$2,external_invoice_id=CASE WHEN $2='invoice' THEN $3 ELSE external_invoice_id END,external_payment_id=CASE WHEN $2='payment' THEN $3 ELSE external_payment_id END,checkout_url=$4,expires_at=$5::timestamptz,status=CASE WHEN status IN ('created','creating','creation_uncertain') THEN 'pending' ELSE status END,error_code=CASE WHEN status IN ('created','creating','creation_uncertain') THEN NULL ELSE error_code END,updated_at=clock_timestamp() WHERE purchase_id=$1::uuid",[id,checkout.external_kind,checkout.external_id,checkout.checkout_url,checkout.expires_at]);
    await r(tx,"UPDATE public.interaction_tokens SET checkout_url=$2,external_payment_id=CASE WHEN $3='payment' THEN $4 ELSE external_payment_id END,expires_at=$5::timestamptz WHERE token=$1",[p.payment_token,checkout.checkout_url,checkout.external_kind,checkout.external_id,checkout.expires_at]);
   });
  }
@@ -155,10 +163,10 @@ export class WebCommerceRepository {
     }else await r(tx,"SELECT * FROM public.media_mark_invoice_paid($1,$2,'invoice_payload',$3,$4,NULL,NULL,$5,$6,$7::integer,NULL)",[p.payment_token,p.chat_id,action,p.provider,payment.external_payment_id,quote.currency,quote.amount]);
     const token=(await r(tx,"SELECT status FROM public.interaction_tokens WHERE token=$1",[p.payment_token]))[0];
     if(!token||!['paid','fulfilled'].includes(token.status))throw new WebError(409,'payment_confirmation_conflict');
-    await r(tx,"UPDATE app_private.web_purchases SET status=CASE WHEN status='fulfilled' THEN status ELSE 'paid' END,error_code=NULL WHERE purchase_id=$1::uuid",[id]);
+    await r(tx,"UPDATE app_private.web_purchases SET status='paid',error_code=NULL WHERE purchase_id=$1::uuid AND status NOT IN ('fulfilled','fulfillment_pending')",[id]);
    }else{
     const status=payment.status==='expired'?'expired':['failed','refunded'].includes(payment.status)?'failed':'pending';
-    await r(tx,"UPDATE app_private.web_purchases SET status=CASE WHEN status IN ('paid','fulfillment_pending','fulfilled') THEN status ELSE $2 END,error_code=CASE WHEN $3='refunded' THEN 'provider_refunded' ELSE error_code END WHERE purchase_id=$1::uuid",[id,status,payment.status]);
+    await r(tx,"UPDATE app_private.web_purchases SET status=CASE WHEN status IN ('paid','fulfillment_pending','fulfilled') OR (status IN ('expired','failed') AND $2='pending') THEN status ELSE $2 END,error_code=CASE WHEN $3='refunded' THEN 'provider_refunded' ELSE error_code END WHERE purchase_id=$1::uuid",[id,status,payment.status]);
    }
    return asPurchase((await r(tx,"SELECT * FROM app_private.web_purchases WHERE purchase_id=$1::uuid",[id]))[0]!);
   });

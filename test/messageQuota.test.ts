@@ -70,6 +70,9 @@ test('daily message admission is shared, durable and atomic across channels', { 
     await db`DELETE FROM app_private.message_admissions WHERE user_id=${userId}`;
     await db`DELETE FROM public.interaction_tokens WHERE chat_id IN (${first},${second})`;
     await db`DELETE FROM public.chat_scene_sessions WHERE chat_id IN (${first},${second})`;
+    await db`DELETE FROM app_private.web_events WHERE chat_id IN (${first},${second})`;
+    await db`DELETE FROM app_private.web_event_counters WHERE chat_id IN (${first},${second})`;
+    await db`DELETE FROM app_private.web_activity WHERE chat_id IN (${first},${second})`;
     await db`DELETE FROM public.chat_state WHERE user_id=${userId}`;
     await db`DELETE FROM public.users WHERE user_id=${userId}`;
     await db.end();

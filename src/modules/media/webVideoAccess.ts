@@ -19,7 +19,7 @@ const iso = (value: unknown) => value == null ? null : new Date(String(value)).t
 export const WEB_VIDEO_ACCESS_SECONDS = 120;
 export type WebVideoContext = {
  video: { video_id: string; bucket_name: string; storage_path: string; requested_photo_uuid:string; source_photo_uuid:string; media_signature:string; source_photo_bucket_name:string; source_photo_storage_path:string } | null;
- full_active: boolean; video_pass_active: boolean; panel_delivered: boolean; scene_active: boolean;
+ full_active: boolean; video_pass_active: boolean; gift_available?: boolean; panel_delivered: boolean; scene_active: boolean;
  delivery?: Row | null;
 };
 export type VideoPhotoContext = {chat_id: number; scene_session_id: string | null; character_i: number; media_signature: string; panel_id: number;media_id:string};
@@ -28,12 +28,12 @@ export type VideoPhotoContext = {chat_id: number; scene_session_id: string | nul
 export class WebVideoAccess {
  constructor(private readonly db: typeof sql = sql, private readonly signer = signVideoUrl, private readonly now: () => number = Date.now) {}
  async context(photo: VideoPhotoContext, db: DB = this.db): Promise<WebVideoContext> {
-  const [row] = await query(db, 'SELECT public.media_video_context($1,$2,$3::integer,$4,$5,$6) AS result', [photo.chat_id, photo.scene_session_id, photo.character_i, photo.media_signature, photo.panel_id,photo.media_id]);
+  const [row] = await query(db, 'SELECT public.media_video_context($1,$2,$3::integer,$4,$5,$6,true) AS result', [photo.chat_id, photo.scene_session_id, photo.character_i, photo.media_signature, photo.panel_id,photo.media_id]);
   return row!.result as WebVideoContext;
  }
  async contexts(photos:Array<VideoPhotoContext&{media_id:string}>):Promise<Map<string,WebVideoContext>>{
   if(!photos.length)return new Map();
-  const result=await query(this.db,`SELECT p.media_id,public.media_video_context(p.chat_id,p.scene_session_id,p.character_i,p.media_signature,p.panel_id,p.media_id) AS result
+  const result=await query(this.db,`SELECT p.media_id,public.media_video_context(p.chat_id,p.scene_session_id,p.character_i,p.media_signature,p.panel_id,p.media_id,true) AS result
     FROM jsonb_to_recordset($1::text::jsonb) AS p(media_id text,chat_id bigint,scene_session_id text,character_i integer,media_signature text,panel_id bigint)`,[JSON.stringify(photos)]);
   return new Map(result.map(row=>[row.media_id,row.result as WebVideoContext]));
  }
@@ -58,17 +58,25 @@ export class WebVideoAccess {
   const photoPath=String(row.source_photo_storage_path??'').replace(/^\/+/, '');
   const rawBucket=String(row.source_photo_bucket_name??'').trim();
   const bucket=config.MEDIA_BUCKET_ALIAS_MAP_JSON[rawBucket.toLowerCase()]??rawBucket;
-  const sourcePhotoUrl=photoPath&&bucket?`${config.MEDIA_STORAGE_BASE_URL.replace(/\/+$/u,'')}/storage/v1/object/public/${bucket}/${photoPath}`:null;
-  return {delivery_id: row.delivery_id, video_id: row.video_id, status: row.status, ready_at: iso(row.eligible_at ?? row.ready_at),
-   source_photo_reveal_at:iso(row.source_photo_reveal_at),requested_photo_uuid:row.requested_photo_uuid??null,
-   source_photo_uuid:row.source_photo_uuid??null,source_photo_url:sourcePhotoUrl,
+  const revealAt=iso(row.source_photo_reveal_at);
+  const revealed=row.status==='delivered'||(revealAt!==null&&Date.parse(revealAt)<=this.now());
+  const sourcePhotoUrl=revealed&&photoPath&&bucket?`${config.MEDIA_STORAGE_BASE_URL.replace(/\/+$/u,'')}/storage/v1/object/public/${bucket}/${photoPath}`:null;
+  return {delivery_id: row.delivery_id, video_id: row.video_id, status: row.status, ...(row.created_at?{created_at:iso(row.created_at)!}:{}), ready_at: iso(row.eligible_at ?? row.ready_at),
+   source_photo_reveal_at:revealAt,requested_photo_uuid:row.requested_photo_uuid??null,
+   source_photo_uuid:revealed?row.source_photo_uuid??null:null,source_photo_url:sourcePhotoUrl,
    same_photo:row.requested_photo_uuid==null?null:String(row.requested_photo_uuid)===String(row.source_photo_uuid),
    panel_id:row.photo_message_id==null?null:String(row.photo_message_id),scene_session_id:row.scene_session_id??null,access_path: '/web/commerce/video-deliveries/' + row.delivery_id};
  }
  async access(userId: string, id: string) {
   let delivery = await this.owned(userId, id);
   if (delivery.status === 'delivered') return this.completedAccess(delivery);
-  if (delivery.status === 'uncertain' || delivery.status === 'sending') return this.publicDelivery(delivery);
+  if (delivery.status === 'uncertain') return this.publicDelivery(delivery);
+  if (delivery.status === 'sending') {
+   const claimTime=new Date(String(delivery.updated_at)).getTime();
+   if(delivery.source!=='web'||!Number.isFinite(claimTime)||this.now()-claimTime<WEB_VIDEO_ACCESS_SECONDS*1000)return this.publicDelivery(delivery);
+   // Web only signs a URL and returns it after completion. A dead signer can be retried by its original receipt.
+   await query(this.db,'SELECT public.media_fail_video_delivery($1::uuid,$2::uuid,$3,true)',[id,delivery.claim_token,'web_signing_lease_expired']);
+  }
   if (new Date(String(delivery.eligible_at)).getTime() > this.now()) return this.publicDelivery(delivery);
   const claim = randomUUID();
   await query(this.db, 'SELECT public.media_claim_video_delivery($1::uuid,$2::uuid) AS result', [id, claim]);
