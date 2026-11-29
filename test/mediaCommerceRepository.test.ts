@@ -82,7 +82,7 @@ function createTaggedQueryStub(responses: unknown[][] = []) {
 
   return {
     calls,
-    query,
+    query: Object.assign(query, { begin: <T>(fn: (tx: typeof query) => T) => fn(query) }),
   };
 }
 
@@ -1120,7 +1120,7 @@ test("upsertInvoiceToken preserves idempotent repeat shape through media_upsert_
 });
 
 test("upsertInvoiceToken normalizes string payload_json into an object before calling media_upsert_invoice_token", async () => {
-  const { query, calls } = createTaggedQueryStub([[
+  const { query, calls } = createTaggedQueryStub([[{chat_id:"101", user_id:"owner"}], [{user_id:"owner", full_active:false}], [
     {
       token: "inv-1",
       kind: "invoice_payload",
@@ -1168,12 +1168,14 @@ test("upsertInvoiceToken normalizes string payload_json into an object before ca
     invoice_button_text: "Button",
   });
 
-  assert.equal(calls.length, 1);
-  assertJsonbParameter(calls[0]?.values[6], { subscription_days: 14 });
+  assert.equal(calls.length, 3);
+  assert.match(calls[0]!.sql, /public\.chat_state[\s\S]+FOR SHARE/);
+  assert.match(calls[1]!.sql, /public\.users[\s\S]+FOR SHARE/);
+  assertJsonbParameter(calls[2]?.values[6], { subscription_days: 14 });
 });
 
 test("upsertInvoiceToken preserves explicit SBP payment fields", async () => {
-  const { query, calls } = createTaggedQueryStub([[
+  const { query, calls } = createTaggedQueryStub([[{chat_id:"101", user_id:"owner"}], [{user_id:"owner", full_active:false}], [
     {
       token: "inv-sbp-1",
       kind: "invoice_payload",
@@ -1225,10 +1227,12 @@ test("upsertInvoiceToken preserves explicit SBP payment fields", async () => {
     invoice_button_text: "Button",
   });
 
-  assert.equal(calls[0]?.values[9], "sbp");
-  assert.equal(calls[0]?.values[10], 299);
-  assert.equal(calls[0]?.values[11], "RUB");
-  assert.equal(calls[0]?.values[12], null);
+  assert.match(calls[0]!.sql, /public\.chat_state[\s\S]+FOR SHARE/);
+  assert.match(calls[1]!.sql, /public\.users[\s\S]+FOR SHARE/);
+  assert.equal(calls[2]?.values[9], "sbp");
+  assert.equal(calls[2]?.values[10], 299);
+  assert.equal(calls[2]?.values[11], "RUB");
+  assert.equal(calls[2]?.values[12], null);
 });
 
 test("upsertInvoiceToken rejects missing derived payment fields and corrupt payload", async () => {
@@ -1287,7 +1291,7 @@ test("upsertInvoiceToken rejects missing derived payment fields and corrupt payl
 });
 
 test("upsertInvoiceTokens delegates to media_upsert_invoice_tokens", async () => {
-  const { query, calls } = createTaggedQueryStub([[
+  const { query, calls } = createTaggedQueryStub([[{chat_id:"101", user_id:"owner"}], [{user_id:"owner", full_active:false}], [
     {
       token: "inv-1",
       kind: "invoice_payload",
@@ -1383,8 +1387,10 @@ test("upsertInvoiceTokens delegates to media_upsert_invoice_tokens", async () =>
   assert.equal(result.length, 2);
   assert.equal(result[0]?.token, "inv-1");
   assert.equal(result[1]?.token, "inv-2");
-  assert.match(calls[0]?.sql ?? "", /FROM public\.media_upsert_invoice_tokens\(/u);
-  assertJsonbParameter(calls[0]?.values[0], [
+  assert.match(calls[0]!.sql, /public\.chat_state[\s\S]+FOR SHARE/);
+  assert.match(calls[1]!.sql, /public\.users[\s\S]+FOR SHARE/);
+  assert.match(calls[2]?.sql ?? "", /FROM public\.media_upsert_invoice_tokens\(/u);
+  assertJsonbParameter(calls[2]?.values[0], [
     {
       token: "inv-1",
       kind: "invoice_payload",

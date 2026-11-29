@@ -95,6 +95,7 @@ test("SbpPaymentAdapter sends Platega transaction/process request and maps respo
     assert.equal(requests.length, 1);
     assert.equal(requests[0]?.url, "https://platega.example/api/transaction/process");
     assert.equal((requests[0]?.init?.method ?? "").toUpperCase(), "POST");
+    assert.equal(requests[0]?.init?.redirect, "error");
     assert.ok(requests[0]?.init?.signal instanceof AbortSignal);
     assert.ok(SBP_PAYMENT_REQUEST_TIMEOUT_MS < 120_000);
     assert.deepEqual(requests[0]?.init?.headers, {
@@ -118,6 +119,26 @@ test("SbpPaymentAdapter sends Platega transaction/process request and maps respo
     });
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("SBP status requests also reject redirects", async (t) => {
+  const request = t.mock.method(globalThis, "fetch", async (_input: unknown, init?: RequestInit) => {
+    assert.equal(init?.redirect, "error");
+    return Response.json({status: "CONFIRMED"});
+  });
+  assert.equal(await new SbpPaymentAdapter().getTransactionStatus("fixture"), "CONFIRMED");
+  assert.equal(request.mock.callCount(), 1);
+});
+
+test("SBP treats an unusable checkout link as an uncertain payment", async (t) => {
+  for (const redirect of ["http://bank.example/pay", "https://user@bank.example/pay", "https://@bank.example/pay", "https:///pay", "/relative"]) {
+    const request = t.mock.method(globalThis, "fetch", async () => Response.json({transactionId: "tx", redirect}));
+    await assert.rejects(
+      new SbpPaymentAdapter().createPayment({token:"fixture", amount_rub:10, description:"test"}),
+      (e: unknown) => e instanceof SbpPaymentError && e.outcome === "ambiguous",
+    );
+    request.mock.restore();
   }
 });
 

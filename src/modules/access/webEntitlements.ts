@@ -6,13 +6,27 @@ import {createHash,randomUUID} from 'node:crypto';
 import {MediaCatalogRepository} from '../media/catalogRepository.js';
 import {MediaEventRepository} from '../media/mediaEventRepository.js';
 import {loadSceneAccessStatus,loadFreeCredits,redeemFreeSceneUnlock,redeemFreeFastSceneSkip,redeemFreePhotoUnlock} from './accessRepository.js';
-import {calculateMediaPriceRequired} from './actionEligibility.js';
+import {calculateMediaPriceRequired,hasSceneAccess,hasVideoAccess,hasVideoGift} from './actionEligibility.js';
 import {config} from '../../config.js';
 import type {WebVideoAccess} from '../media/webVideoAccess.js';
 import {VideoCommerceRepository} from '../media/videoRepository.js';
 type DB=Pick<typeof sql,'unsafe'>;
 export const photoEvents=['media.photo.unlocked.free','media.photo.unlocked.paid','media.photo.unlocked.subscription','media.photo.unlocked.scene_pass'];
-export async function getEntitlements(query:typeof sql,userId:string){const columns=config.MEDIA_VIDEO_ENABLED?',subscription_tier,subscription_tier_sku':'';const row=(await r(query,"SELECT subscription_sku,subscription_until,entitlements_jsonb AS balances"+columns+" FROM public.users WHERE user_id=$1",[userId]))[0];if(!row)throw new WebError(401,'account_not_found');const active=Boolean(row.subscription_until&&new Date(row.subscription_until).getTime()>Date.now());const full=active&&row.subscription_tier==='full'&&row.subscription_tier_sku===row.subscription_sku;return {subscription_sku:row.subscription_sku,subscription_until:iso(row.subscription_until),balances:row.balances,subscription_active:active,subscription_tier:full?'full':'base',full_active:full};}
+export async function getEntitlements(query:DB,userId:string){
+ const [row]=await r(query,`SELECT subscription_sku,subscription_until,entitlements_jsonb AS balances,
+   subscription_until > clock_timestamp() AS subscription_active,
+   subscription_tier,subscription_tier_sku FROM public.users WHERE user_id=$1`,[userId]);
+ if(!row)throw new WebError(401,'account_not_found');
+ const active=row.subscription_active===true;
+ const full=active && row.subscription_tier==='full' && row.subscription_tier_sku===row.subscription_sku;
+ return {subscription_sku:row.subscription_sku,subscription_until:iso(row.subscription_until),balances:row.balances,
+   subscription_active:active,subscription_tier:full?'full':'base',full_active:full};
+}
+
+export function hasSceneFeatureGift(feature:string|undefined,balances:{free_scene_unlocks?:number;free_fast_scene_skips?:number}|null|undefined) {
+ return (feature==='scene_unlock' && Number(balances?.free_scene_unlocks)>0)
+   || (feature==='fast_scene_skip' && Number(balances?.free_fast_scene_skips)>0);
+}
 
 type FreeFeatureReceipt={available:boolean;fulfilled:boolean;feature_key:string;operation_id?:string;video_delivery_id?:string;reason?:string};
 export const featureToken=(userId:string,clientId:string)=>'web_free_feature_'+createHash('sha256').update(userId+':'+clientId).digest('hex').slice(0,32);
@@ -42,9 +56,8 @@ export async function redeemFreeFeature(query:typeof sql,videos:WebVideoAccess,u
    if(feature==='video_unlock'||feature==='video_pass'){
     if(c.scene_session_id!==quote.scene_session_id||!c.scene_session_id)throw new WebError(409,'stale_scene');
     const offer=await new VideoCommerceRepository(tx as unknown as typeof sql).passOfferContext(c.chat_id,c.scene_session_id,'web');
-    if(offer.full_active||offer.video_pass_active)throw new WebError(409,'video_already_available');
-    const balance=feature==='video_unlock'?offer.free_video_unlocks:offer.free_video_passes;
-    if(!(balance>0))return unavailable;
+    if(hasVideoAccess(offer))throw new WebError(409,'video_already_available');
+    if(!hasVideoGift(feature,offer))return unavailable;
     let deliveryId:string|undefined;
     const giftToken='gift:'+token;
     if(quote.video_id&&quote.panel_id&&quote.requested_photo_uuid){
@@ -69,12 +82,10 @@ export async function redeemFreeFeature(query:typeof sql,videos:WebVideoAccess,u
    if(stored?.status==='fulfilled')return {available:true,fulfilled:true,feature_key:feature,operation_id:stored.payload_json.web_event_id as string};
    if(!stored){
     if(c.scene_session_id!==quote.scene_session_id||!c.scene_session_id)throw new WebError(409,'stale_scene');
-    if(feature==='fast_scene_skip'&&c.scene_mode!=='fast')throw new WebError(409,'feature_not_available');
     const state=await loadSceneAccessStatus(tx as unknown as typeof sql,{chat_id:c.chat_id,scene_session_id:c.scene_session_id});
-    if(feature==='scene_unlock'&&(state?.subscription_active||state?.scene_access_active))return {available:true,fulfilled:true,feature_key:feature,reason:'already_entitled'};
+    if(feature==='scene_unlock'&&state&&hasSceneAccess(state))return {available:true,fulfilled:true,feature_key:feature,reason:'already_entitled'};
     const credits=await loadFreeCredits(tx as unknown as typeof sql,c.chat_id);
-    const balance=feature==='scene_unlock'?credits?.free_scene_unlocks:credits?.free_fast_scene_skips;
-    if(!balance||balance<=0)return {available:false,fulfilled:false,feature_key:feature};
+    if(!hasSceneFeatureGift(feature,credits))return {available:false,fulfilled:false,feature_key:feature};
     const eventId=randomUUID();
     const payload={source:'web',feature_key:feature,...(feature==='scene_unlock'?{duration_days:config.SCENE_ACCESS_DAYS}:{}),request_fingerprint:fingerprint,web_event_id:eventId,web_quote:quote};
     stored=(await r(tx,"INSERT INTO public.interaction_tokens(token,kind,chat_id,scene_session_id,turn_no,action_kind,payload_json) VALUES($1,'button_callback',$2,$3,$4,$5,$6::text::jsonb) RETURNING *",[token,c.chat_id,c.scene_session_id,c.turn_no,action,JSON.stringify(payload)]))[0]!;

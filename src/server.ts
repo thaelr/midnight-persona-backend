@@ -359,6 +359,7 @@ export function buildApp(options: BuildAppOptions = {}) {
       }
       if ([
         "sbp_invoice_kind_invalid",
+        "sbp_invoice_not_payable",
         "sbp_payment_source_invalid",
         "sbp_invoice_status_invalid",
         "sbp_invoice_action_invalid",

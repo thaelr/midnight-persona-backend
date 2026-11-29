@@ -4,8 +4,14 @@ import {WebError} from '../../web/types.js';
 import type {WebCommerceRepository} from './webPurchaseRepository.js';
 import type {WebProductPlan,WebPurchase,WebCommerceQuote} from '../../web/commerceTypes.js';
 import {PaymentProviderRegistry,ProviderError,type ProviderCreateInput,type ProviderPayment} from '../../payments/providers.js';
-import {eligibleWebUpgrade} from '../access/webUpgradeEligibility.js';
+import {hasVideoAccess} from '../access/actionEligibility.js';
+import {baseConflictsWithFull,eligibleWebUpgrade} from '../access/webUpgradeEligibility.js';
 import type {PublicPurchase} from '../../web/commercePresentation.js';
+export const purchaseReviewReasons=['duplicate_payment_requires_review','paid_scene_requires_review','paid_base_requires_review'];
+export function requiresPurchaseReview(reason:string|null):boolean {
+ return reason!=null && purchaseReviewReasons.includes(reason);
+}
+
 export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew'};
 
 export async function buildWebQuote(repository:WebCommerceRepository,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,userId:string,input:{chat_code?:string;sku:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew'}):Promise<WebCommerceQuote>{
@@ -23,8 +29,10 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
   if(plan.feature_key==='video_pass'||plan.feature_key==='scene_unlock') quote.payload={...quote.payload,duration_days:config.SCENE_ACCESS_DAYS,grant_cycle:plan.grant_cycle??null};
   if(plan.kind==='subscription'){
    quote.payload={...quote.payload,account_subscription:true,subscription_tier:plan.subscription_tier??'base',subscription_change:input.subscription_change??'renew'};
+   const rights=await repository.getEntitlements(userId);
+   if(baseConflictsWithFull(plan.subscription_tier,rights.full_active))throw new WebError(409,'base_unavailable_during_full');
    if(input.subscription_change==='upgrade'){
-    const upgrade=eligibleWebUpgrade(plan,await repository.getEntitlements(userId));
+    const upgrade=eligibleWebUpgrade(plan,rights);
     if(!upgrade)throw new WebError(409,'upgrade_unavailable');
     if(upgrade.amount_rub==null||upgrade.amount_rub<=0)throw new WebError(409,'upgrade_price_unavailable');
     quote.amount=String(upgrade.amount_rub);quote.amount_xtr=upgrade.amount_xtr;
@@ -50,7 +58,7 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
     const access=await repository.videos.context(offer);
     if(!access.video||!access.scene_active)throw new WebError(409,'video_unavailable');
     if(input.video_id&&input.video_id!==access.video.video_id)throw new WebError(409,'stale_video_offer');
-    if(access.full_active||access.video_pass_active)throw new WebError(409,'video_already_available');
+    if(hasVideoAccess(access))throw new WebError(409,'video_already_available');
     Object.assign(quote,{video_id:access.video.video_id,media_id:offer.media_id,requested_photo_uuid:access.video.requested_photo_uuid,
      source_photo_uuid:access.video.source_photo_uuid,video_media_signature:access.video.media_signature,media_signature:offer.media_signature,panel_id:offer.panel_id,turn_no:offer.turn_no,scene_turn_no:offer.scene_turn_no});
    }
@@ -73,7 +81,7 @@ export async function createCheckout(repository:WebCommerceRepository,providers:
  }
 
 export async function recover(repository:WebCommerceRepository,p:WebPurchase):Promise<WebPurchase>{
-  if(p.error_code==='duplicate_payment_requires_review'||p.error_code==='paid_scene_requires_review')return p;
+  if(requiresPurchaseReview(p.error_code))return p;
   if(p.status==='paid'||p.status==='fulfillment_pending')return repository.fulfill(p.purchase_id);
   return p;
  }
@@ -98,7 +106,7 @@ export async function notification(repository:WebCommerceRepository,providers:Pa
   return {accepted:true,purchase_id:p.purchase_id,status:p.status};
  }
 
-export async function purchase(repository:WebCommerceRepository,providers:PaymentProviderRegistry,consent:(userId:string)=>Promise<void>,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,allowedProviders:(userId:string)=>Promise<string[]>,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,input:PurchaseInput){
+export async function purchase(repository:WebCommerceRepository,providers:PaymentProviderRegistry,consent:(userId:string)=>Promise<void>,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,input:PurchaseInput){
   await consent(userId);
   const old=await repository.findByClient(userId,input.client_message_id);
   if(old){if(old.fingerprint!==purchaseFingerprint(input,old.quote)||(input.video_id&&input.video_id!==old.quote.video_id))throw new WebError(409,'idempotency_conflict');if(old.status==='created')await createCheckout(repository,providers,old);return publicPurchase(await recover(repository,await repository.getOwned(userId,old.purchase_id)));}
@@ -113,7 +121,7 @@ export async function purchase(repository:WebCommerceRepository,providers:Paymen
    if(quote.kind==='feature'){const free=await repository.redeemFreeFeature(userId,quote,input.client_message_id,identity);if(free.available)return free;}
    if(!input.provider)throw new WebError(402,'payment_required');
    if(quote.amount==='0')throw new WebError(409,'web_price_unavailable');
-   if(!(await allowedProviders(userId)).includes(input.provider))throw new WebError(400,'payment_method_unavailable');
+   if(!providers.list('web').includes(input.provider))throw new WebError(400,'payment_method_unavailable');
    const provider=providers.get(input.provider,'web');
    const result=await repository.createOrGet(userId,input.client_message_id,fingerprint,quote,provider.id);
    const p=result.purchase;

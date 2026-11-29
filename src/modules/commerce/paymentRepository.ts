@@ -1,4 +1,7 @@
 import type { PaidInvoiceToken } from '../../mediaCommerceTypes.js';
+import type { TransactionSql } from 'postgres';
+import { invoiceSubscriptionTier } from './paymentFlow.js';
+import { lockFullSubscriptionState } from '../access/accessRepository.js';
 import type { MarkInvoicePaidInput, QueryClient, RecordSbpProviderEventInput, StorePrecheckoutResultInput } from '../../mediaCommerceRepository/shared.js';
 
 export class MediaPaymentRepository {
@@ -16,7 +19,7 @@ export class MediaPaymentRepository {
   }
 
   async markInvoicePaid(input: MarkInvoicePaidInput): Promise<PaidInvoiceToken | null> {
-    const rows = await this.query<PaidInvoiceToken[]>`
+    const claim = (query: QueryClient | TransactionSql) => query<PaidInvoiceToken[]>`
       SELECT *
       FROM public.media_mark_invoice_paid(
         ${input.token}::text,
@@ -33,7 +36,17 @@ export class MediaPaymentRepository {
       )
     `;
 
-    return rows[0] ?? null;
+    if (input.expected_action_kind !== 'subscription_payment') return (await claim(this.query))[0] ?? null;
+    return this.query.begin(async tx => {
+      const full = await lockFullSubscriptionState(tx, [input.chat_id]);
+      const paid = (await claim(tx))[0];
+      if (paid && full.get(input.chat_id) && invoiceSubscriptionTier(paid.payload_json) === 'base') {
+        // Persist the conflict together with the provider's successful claim, even if fulfillment never starts.
+        await tx`UPDATE public.interaction_tokens SET failure_reason = 'paid_subscription_requires_review'
+          WHERE token = ${paid.token} AND chat_id = ${paid.chat_id}::bigint AND status = 'paid'`;
+      }
+      return paid ?? null;
+    });
   }
 
   async markSbpInvoiceCanceled(externalPaymentId: string): Promise<number> {

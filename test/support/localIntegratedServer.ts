@@ -10,7 +10,7 @@ import {installTestEnv} from '../testEnv.js';
 const database=process.env.TEST_DATABASE_URL;
 if(!database)throw new Error('TEST_DATABASE_URL required');
 const target=new URL(database);
-if(!['127.0.0.1','localhost'].includes(target.hostname)||target.pathname!=='/mp_v31_browser_test')throw new Error('Dedicated local browser database required');
+if(!['127.0.0.1','localhost'].includes(target.hostname)||!['/mp_v31_browser_test','/mp_v31_arch_native_product_test'].includes(target.pathname))throw new Error('Dedicated local browser database required');
 process.env.NODE_ENV='test';
 process.env.DATABASE_URL=database;
 process.env.INTERNAL_API_KEY='local-integrated-fixture-key';
@@ -53,7 +53,7 @@ const app=buildApp({logger:false,localizationService:localization,web:{repositor
 app.get('/fixture/metrics',async()=>({providerCreates,worker:Boolean(worker)}));
 await app.listen({host:'127.0.0.1',port:55451});
 const fixture={authId,userId:profile.user_id,accessToken,expires,gateway:'http://127.0.0.1:55451',database:target.pathname.slice(1),worker:Boolean(worker)};
-const evidenceRoot=resolve(existsSync('../DELIVERY_MANIFEST.json')?'../verification':'../../verification');
+const evidenceRoot=resolve(process.env.MP_TEST_EVIDENCE_DIR??(existsSync('../DELIVERY_MANIFEST.json')?'../verification':'../../verification'));
 await writeFile(resolve(evidenceRoot,'browser-fixture.json'),JSON.stringify(fixture,null,2));
 console.log('Local integrated Gateway ready on 127.0.0.1:55451; synthetic Auth/payment adapter; real PostgreSQL.');
 for(const signal of ['SIGINT','SIGTERM'] as const)process.on(signal,()=>{void(async()=>{await app.close();await sql.end({timeout:5});process.exit(0);})();});

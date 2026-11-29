@@ -160,6 +160,7 @@ export type SceneAccessStatusInput = {
 
 export type SceneAccessStatus = {
   user_id?: string | null;
+  full_active?: boolean;
   scene_access_payment_token?: string | null;
   chat_id: number | null;
   scene_session_id: string | null;

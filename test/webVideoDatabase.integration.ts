@@ -12,7 +12,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
  const invoice={title:'Neutral test',description:'Neutral synthetic product',label:'Test',button_text:'Buy',amount_xtr:10,amount_rub:100};
  process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...invoice,sku:'test_base_video',days:7,amount_rub:300,amount_xtr:30},{...invoice,sku:'test_full_video',tier:'full',days:30,amount_rub:1000,amount_xtr:100}]);
  process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{...invoice,sku:'test_photo_video'}]);
- process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...invoice,sku:'test_video_unlock',feature_key:'video_unlock'},{...invoice,sku:'test_scene_unlock',feature_key:'scene_unlock'},
+ process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...invoice,sku:'test_fast_skip',feature_key:'fast_scene_skip'},{...invoice,sku:'test_video_unlock',feature_key:'video_unlock'},{...invoice,sku:'test_scene_unlock',feature_key:'scene_unlock'},
   {...invoice,sku:'test_video_pass',feature_key:'video_pass',amount_rub:500,scene_unlock_upgrade:{amount_xtr:91,amount_rub:333,discount_percent:50}}]);
  process.env.MEDIA_VIDEO_ENABLED='true';process.env.MEDIA_UPGRADE_DISCOUNT_PERCENT='10';process.env.MEDIA_FULL_DISCOUNT_PERCENT='15';process.env.SUPABASE_URL='https://example.supabase.co';process.env.SUPABASE_SERVICE_ROLE_KEY='synthetic';
  const [{WebRepository},{WebCommerceRepository},{WebCommerceService},{WebVideoAccess},{VideoCommerceRepository},{MediaCommerceDecisionService},{MediaCommerceRepository},{PaymentProviderRegistry}]=await Promise.all([import('../src/modules/chats/webRepository.js'),import('../src/modules/commerce/webPurchaseRepository.js'),import('../src/web/commerce.js'),import('../src/modules/media/webVideoAccess.js'),import('../src/modules/media/videoRepository.js'),import('../src/application/mediaCommerceDecision.js'),import('../src/application/mediaCommerceRepository.js'),import('../src/payments/providers.js')]);
@@ -77,6 +77,162 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const upgrade=await service.purchase(userId,{client_message_id:randomUUID(),sku:'test_full_video',provider:'test_video',subscription_change:'upgrade'});assert.ok('purchase_id' in upgrade);await paid(upgrade.purchase_id);
   const full=await service.entitlements(userId);assert.equal(full.full_active,true);assert.ok(Date.parse(full.subscription_until!)-Date.now()>29.99*86400000);
   const [count]=await db`SELECT count(*) AS n FROM public.chat_state WHERE user_id=${userId}`;assert.equal(Number(count!.n),0);
+ });
+ await t.test('active Full serializes against Base checkout, preserves paid Base for review and allows a Full renewal',async()=>{
+  const o=await owner();
+  const baseInput={client_message_id:randomUUID(),sku:'test_base_video',provider:provider.id};
+  const base=await service.purchase(o.userId,baseInput);
+  assert.ok('purchase_id' in base);
+  const pending=await repo.getById(base.purchase_id);
+  assert.ok(pending);
+  const {buildWebQuote,purchaseFingerprint}=await import('../src/modules/commerce/webPurchases.js');
+  const dormantInput={...baseInput,client_message_id:randomUUID(),chat_code:o.code};
+  const dormantQuote=await buildWebQuote(repo,(_user,chat)=>decisions.webProductPlans(chat),o.userId,dormantInput);
+  const dormant=await repo.createOrGet(o.userId,dormantInput.client_message_id,purchaseFingerprint(dormantInput,dormantQuote),dormantQuote,provider.id);
+  const full=await buy(o,'test_full_video');
+  const fullRow=(await repo.getById(full.purchase_id))!;
+  const payment=(p:typeof pending)=>({provider:p.provider,order_id:p.purchase_id,external_payment_id:'external-'+p.purchase_id,
+   external_invoice_id:null,status:'paid' as const,price_amount:p.quote.amount,price_currency:'RUB',
+   pay_amount:p.quote.amount,paid_amount:p.quote.amount,pay_currency:'RUB',raw_status:'confirmed'});
+  await repo.confirmVerified(full.purchase_id,payment(fullRow));
+  let concurrent!:Promise<unknown>;
+  await db.begin(async tx=>{
+   assert.equal((await tx`SELECT app_private.web_activate_account_subscription(${full.purchase_id}::uuid) AS granted`)[0]!.granted,1);
+   const [backend]=await tx`SELECT pg_backend_pid() AS pid`;
+   // The Base quote was created before the concurrent Full update became visible.
+   concurrent=assert.rejects(repo.createOrGet(o.userId,randomUUID(),pending.fingerprint,pending.quote,pending.provider),{code:'base_unavailable_during_full'});
+   let blocked=false;
+   for(let attempt=0;attempt<100&&!blocked;attempt++){
+    const [lock]=await db`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ${backend!.pid}::int=ANY(pg_blocking_pids(pid))) AS blocked`;
+    blocked=lock!.blocked===true;
+    if(!blocked)await new Promise(resolve=>setTimeout(resolve,15));
+   }
+   assert.ok(blocked,'the stale checkout must wait for the account owner lock');
+  });
+  await concurrent;
+  for(const chat of [undefined,o.code]){
+   await assert.rejects(service.purchase(o.userId,{...baseInput,chat_code:chat,client_message_id:randomUUID()}),{code:'base_unavailable_during_full'});
+  }
+  assert.equal((await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`)[0]!.n,3);
+  assert.equal(await repo.claimCreation(dormant.purchase.purchase_id),false);
+  const stopped=(await repo.getById(dormant.purchase.purchase_id))!;
+  assert.equal(stopped.status,'failed');assert.equal(stopped.external_payment_id,null);
+  const original=(await service.entitlements(o.userId)).subscription_until;
+  await Promise.all([paid(base.purchase_id),paid(base.purchase_id)]);
+  const review=await service.status(o.userId,base.purchase_id);
+  assert.equal(review.status,'fulfillment_pending');
+  assert.equal(review.review_required,true);
+  const held=(await repo.getById(base.purchase_id))!;
+  assert.equal(held.error_code,'paid_base_requires_review');
+  assert.equal(held.provider_data?.status,'paid');
+  await repo.confirmVerified(base.purchase_id,{...payment(pending),status:'pending'});
+  assert.equal((await repo.getById(base.purchase_id))?.provider_data?.status,'paid');
+  assert.equal((await db`SELECT status FROM public.interaction_tokens WHERE token=${held.payment_token}`)[0]!.status,'paid');
+  assert.equal((await service.entitlements(o.userId)).subscription_until,original);
+  const renewal=await buy(o,'test_full_video',{subscription_change:'renew'});
+  await paid(renewal.purchase_id);
+  assert.equal(Date.parse((await service.entitlements(o.userId)).subscription_until!)-Date.parse(original!),30*86400000);
+  await db`UPDATE public.users SET subscription_until=now()-interval '1 day' WHERE user_id=${o.userId}`;
+  await Promise.all([repo.fulfill(base.purchase_id),service.recoverPending(),paid(base.purchase_id)]);
+  const delayed=await service.status(o.userId,base.purchase_id);
+  assert.equal(delayed.review_required,true);
+  assert.equal((await service.entitlements(o.userId)).subscription_active,false);
+  assert.ok(!(await repo.pendingFulfillments()).some(item=>item.purchase_id===base.purchase_id));
+ });
+ await t.test('Fast Skip is displayed only in Fast and both modes support durable paid and gift resets',async()=>{
+  const native=process.env.NATIVE_INGRESS_URL;
+  const {createWebDeliveryTransport,WebDeliveryWorker}=await import('../src/web/delivery.js');
+  if(native)assert.ok(['localhost','127.0.0.1'].includes(new URL(native).hostname),'Local native Web Ingress required');
+  const transport=native?createWebDeliveryTransport({url:native,secret:'local-web-fixture-secret',allowLoopbackHttp:true,timeoutMs:15_000}):null;
+  const worker=transport?new WebDeliveryWorker({store:accounts,transport}):null;
+  for(const source of ['fast','roleplay'])for(const gift of [true,false]){
+   const o=await owner();
+   await db`UPDATE public.chat_scene_sessions SET scene_mode=${source} WHERE chat_id=${o.chatId} AND scene_session_id=${o.scene}`;
+   await db`UPDATE public.users SET entitlements_jsonb=jsonb_set(coalesce(entitlements_jsonb,'{}'::jsonb),'{free_fast_scene_skips}',to_jsonb(${gift?1:0}::int)) WHERE user_id=${o.userId}`;
+   const catalog=await service.catalog(o.userId,o.code);
+   const offer=catalog.products.find(item=>item.sku==='test_fast_skip');
+   assert.equal(Boolean(offer),source==='fast');
+   if(offer)assert.equal(offer.free_available,gift);
+   const request={client_message_id:randomUUID(),chat_code:o.code,sku:'test_fast_skip',...(gift?{}:{provider:provider.id})};
+   const receipts=await Promise.all([service.purchase(o.userId,request),service.purchase(o.userId,request)]);
+   const [receipt,replay]=receipts;
+   if('purchase_id' in receipt!){
+    assert.ok('purchase_id' in replay!);
+    assert.equal(receipt.purchase_id,replay.purchase_id);
+    await Promise.all([paid(receipt.purchase_id),paid(receipt.purchase_id)]);
+   }else assert.deepEqual(receipt,replay);
+   const operations=await db`SELECT envelope FROM app_private.web_operations WHERE chat_id=${o.chatId} AND envelope#>>'{data,entry_mode}'='fast_scene_skip'`;
+   assert.equal(operations.length,1);
+   const envelope=operations[0]!.envelope;
+   assert.equal(envelope.scene_mode,'fast');
+   assert.equal(envelope.action,'reset');
+   const [token]=await db`SELECT scene_session_id,action_kind,status FROM public.interaction_tokens WHERE token=${envelope.data.payment_token}`;
+   assert.equal(token!.scene_session_id,o.scene);
+   assert.equal(token!.action_kind,gift?'free_fast_scene_skip':'feature_payment');
+   assert.equal((await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`)[0]!.n,gift?0:1);
+   assert.equal(Number((await service.entitlements(o.userId)).balances.free_fast_scene_skips),0);
+   if(worker&&transport){
+    // PostgreSQL function statistics distinguish a completed duplicate dispatch
+    // from an early HTTP acknowledgement. Enable track_functions=pl on the fixture DB.
+    const startCalls=async()=>Number((await db`SELECT coalesce(sum(calls),0) AS n FROM pg_stat_user_functions
+      WHERE schemaname='app_private' AND funcname='web_start_scene'`)[0]!.n);
+    const before=await startCalls();
+    assert.equal(await worker.runOnce(),'delivered');
+    const target='fast_scene_skip:'+envelope.data.payment_token;
+    async function result(){
+     const [row]=await db`SELECT c.active_scene_session_id,s.scene_mode,s.entry_mode,s.scene_start_id,
+       (SELECT status FROM app_private.web_operations WHERE event_id=${envelope.event_id}) AS operation,
+       (SELECT count(*)::int FROM app_private.engine_event_receipts WHERE source='web' AND event_id=${envelope.event_id}) AS receipts,
+       (SELECT count(*)::int FROM public.chat_messages WHERE chat_id=c.chat_id AND source_event_id=${'scene-start:'+envelope.event_id}) AS greetings,
+       (SELECT count(*)::int FROM public.chat_scene_sessions WHERE chat_id=c.chat_id AND entry_mode='fast_scene_skip') AS skips,
+       (SELECT status FROM public.interaction_tokens WHERE token=${envelope.data.payment_token}) AS token
+       FROM public.chat_state c JOIN public.chat_scene_sessions s ON s.scene_session_id=c.active_scene_session_id WHERE c.chat_id=${o.chatId}`;
+     return row!;
+    }
+    const deadline=Date.now()+25_000;
+    let row=await result();
+    while(row.operation!=='completed' && Date.now()<deadline){
+     await new Promise(resolve=>setTimeout(resolve,150));row=await result();
+    }
+    assert.equal(row.operation,'completed',source+' '+(gift?'gift':'paid')+' native reset');
+    assert.equal(row.active_scene_session_id,target);assert.equal(row.scene_mode,'fast');assert.equal(row.entry_mode,'fast_scene_skip');
+    assert.ok(row.scene_start_id);assert.equal(row.receipts,1);assert.equal(row.greetings,1);assert.equal(row.skips,1);assert.equal(row.token,'fulfilled');
+    await transport.send(envelope);
+    const duplicateDeadline=Date.now()+15_000;
+    while(await startCalls()<before+2 && Date.now()<duplicateDeadline)await new Promise(resolve=>setTimeout(resolve,150));
+    assert.equal(await startCalls(),before+2,'native Ingress must execute both scene-start calls');
+    const replay=await service.purchase(o.userId,request);
+    if('purchase_id' in receipt!){
+     assert.ok('purchase_id' in replay);assert.equal(replay.purchase_id,receipt.purchase_id);
+     assert.equal((await service.status(o.userId,receipt.purchase_id)).status,'fulfilled');
+    }else assert.deepEqual(replay,receipt);
+    assert.deepEqual(await result(),row);
+    t.diagnostic(`native ${source} + ${gift?'gift':'paid'}: 2 Ingress SQL calls, 1 Fast Skip scene, 1 receipt, 1 greeting, token fulfilled`);
+   }
+  }
+ });
+ await t.test('locale selects presentation providers while hidden supported Web methods execute and recover',async()=>{
+  const o=await owner();
+  const registry=new PaymentProviderRegistry([{...provider,id:'sbp'},{...provider,id:'nowpayments'},{...provider,id:'stars',platforms:['telegram']}]);
+  const {LocalizationService}=await import('../src/localization.js');
+  const localization=new LocalizationService({load:async(locale,namespace)=>namespace==='payment_methods'
+    ? {web:locale==='ru'?['sbp','nowpayments']:['nowpayments']} : {}},{characterGalleryOrder:[],characterVoteUrl:''});
+  const localized=new WebCommerceService(repo,registry,decisions,accounts,localization);
+  const methods=async()=>(await localized.catalog(o.userId)).providers;
+  assert.deepEqual(await methods(),['nowpayments']);
+  const request={client_message_id:randomUUID(),sku:'test_base_video',provider:'sbp'};
+  const checkout=await localized.purchase(o.userId,request);
+  assert.ok('purchase_id' in checkout);
+  assert.equal(checkout.provider,'sbp');
+  await accounts.updateMe(o.userId,{language:'ru'});
+  assert.deepEqual(await methods(),['sbp','nowpayments']);
+  await accounts.updateMe(o.userId,{language:'en'});
+  assert.equal((await localized.receiptByClient(o.userId,request.client_message_id)).purchase_id,checkout.purchase_id);
+  assert.equal((await localized.status(o.userId,checkout.purchase_id)).provider,'sbp');
+  for(const incompatible of ['stars','disabled_method']){
+   await assert.rejects(localized.purchase(o.userId,{...request,client_message_id:randomUUID(),provider:incompatible}),{code:'payment_method_unavailable'});
+  }
+  assert.equal((await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`)[0]!.n,1);
  });
  await t.test('receipt lookup recovers a lost checkout acknowledgement using the owner or alias key, with no new order or provider action',async st=>{
   const [{default:Fastify},{registerWebCommerceRoutes},{WebError}]=await Promise.all([import('fastify'),import('../src/web/commerceRoutes.js'),import('../src/web/types.js')]);
@@ -235,7 +391,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    if(mode==='full')await db`UPDATE public.users SET subscription_sku='test_full_video',subscription_tier_sku='test_full_video',subscription_tier='full',subscription_until=now()+interval '1 day' WHERE user_id=${o.userId}`;
    else await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1}' WHERE user_id=${o.userId}`;
    const before=await service.videoAvailability(o.userId,o.code,m.id);
-   assert.equal(before.video_id,m.vid);assert.equal(before.gift_available,mode==='gift_pass');
+   assert.equal(before.video_id,m.vid);assert.equal(before.gift_available,mode==='gift_pass');assert.equal(before.direct_available,true);
    const firstKey=randomUUID();
    const [first,retry]=await Promise.all([service.requestVideo(o.userId,o.code,m.id,firstKey,m.vid),service.requestVideo(o.userId,o.code,m.id,firstKey,m.vid)]);
    assert.equal(retry.delivery_id,first.delivery_id);
@@ -358,6 +514,24 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   assert.equal((await repo.pendingFulfillments()).some(p=>p.purchase_id===second.purchase_id),false);
   const [count]=await db`SELECT count(*)::integer AS n FROM app_private.video_deliveries WHERE chat_id=${o.chatId}`;assert.equal(count!.n,1);
   assert.equal((await service.videoAvailability(o.userId,o.code,m.id)).video_pass_active,true);
+ });
+ await t.test('Base with a scene VideoPass can upgrade from the profile and the panel keeps its existing offers',async()=>{
+  const o=await owner(),m=await media(o);
+  await paid((await buy(o,'test_base_video')).purchase_id);
+  await paid((await buy(o,'test_video_pass')).purchase_id);
+  const view=await service.videoAvailability(o.userId,o.code,m.id);
+  assert.equal(view.video_pass_active,true);assert.equal(view.direct_available,true);
+  const catalog=await service.catalog(o.userId,o.code);
+  const full=catalog.products.find(p=>p.sku==='test_full_video')!;
+  assert.equal(full.subscription_action,'upgrade');assert.equal(full.show_in_panel,false);
+  assert.equal(full.upgrade?.price.amount,'499');
+  assert.equal(catalog.products.find(p=>p.sku==='test_base_video')?.subscription_action,'renew');
+  const upgraded=await buy(o,'test_full_video',{subscription_change:'upgrade'});
+  assert.equal((await repo.getById(upgraded.purchase_id))!.quote.amount,full.upgrade!.price.amount);
+  await paid(upgraded.purchase_id);assert.equal((await service.entitlements(o.userId)).full_active,true);
+  const updated=await service.catalog(o.userId,o.code);
+  assert.equal(updated.products.find(p=>p.sku==='test_base_video')!.subscription_action,undefined);
+  assert.equal(updated.products.find(p=>p.sku==='test_full_video')!.subscription_action,'renew');
  });
  await t.test('Full upgrade replaces active Base with new 30 days and duplicate receipt does not extend',async()=>{
   const o=await owner();await db`UPDATE public.users SET subscription_sku='test_base_video',subscription_until=now()+interval '60 days' WHERE user_id=${o.userId}`;

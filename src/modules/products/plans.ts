@@ -142,6 +142,10 @@ export function resolvePhotoPlanBySku(
   return plan ? applyPromotionToPlan(plan) : null;
 }
 
+export function nominalSubscriptionPlan(sku:string|null|undefined) {
+  return config.MEDIA_SUBSCRIPTION_PLANS_JSON.find(plan => plan.sku === sku);
+}
+
 export function resolveSubscriptionPlans(): Array<PromotedInvoicePlan<MediaSubscriptionPlan>> {
   return config.MEDIA_SUBSCRIPTION_PLANS_JSON.filter(plan=>config.MEDIA_VIDEO_ENABLED || plan.tier !== 'full').map((plan) => {
     const promoted = applyPromotionToPlan(plan);

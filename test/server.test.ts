@@ -388,6 +388,9 @@ test("public SBP payment endpoint redirects without internal API auth", async (t
     async loadActiveSubscriptionOfferId() {
       return "server-offer";
     },
+    async loadSceneAccessStatus() {
+      return {full_active: false};
+    },
   };
   const sbpCheckoutService = new MediaCommerceDecisionService(
     repository as never,
@@ -432,6 +435,7 @@ test("public SBP payment endpoint maps expected checkout states without 500", as
     { code: "sbp_invoice_expired", status: 410, error: "payment_unavailable" },
     { code: "sbp_invoice_status_invalid", status: 410, error: "payment_unavailable" },
     { code: "sbp_invoice_kind_invalid", status: 410, error: "payment_unavailable" },
+    { code: "sbp_invoice_not_payable", status: 410, error: "payment_unavailable" },
     { code: "sbp_invoice_action_invalid", status: 410, error: "payment_unavailable" },
     { code: "sbp_payment_source_invalid", status: 410, error: "payment_unavailable" },
     { code: "sbp_provider_status_pending", status: 410, error: "payment_unavailable" },

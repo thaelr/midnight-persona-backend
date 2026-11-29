@@ -213,8 +213,8 @@ export class MediaCommerceRepository {
     return this.tokenRepository.loadStoredInvoiceTokens(tokens);
   }
 
-  async loadActiveSubscriptionOfferId(chatId: number): Promise<string | null> {
-    return this.tokenRepository.loadActiveSubscriptionOfferId(chatId);
+  async loadActiveSubscriptionOfferId(chatId: number, tier?: 'base' | 'full'): Promise<string | null> {
+    return this.tokenRepository.loadActiveSubscriptionOfferId(chatId, tier);
   }
 
   async loadAbTestAssignment(

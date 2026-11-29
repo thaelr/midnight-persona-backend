@@ -68,20 +68,17 @@ export function normalizeFeatureKeyValue(
   return normalizeString(value);
 }
 
-export function hasExpectedPaymentDetails(
-  amount: number | null | undefined,
-  expectedCurrency: string | null | undefined,
+export function hasExpectedStarsPaymentDetails(
+  invoice: LoadedInvoiceToken,
   currency: string | null | undefined,
   totalAmount: number | null | undefined,
 ): boolean {
-  const expectedAmount = normalizePositiveInteger(amount);
+  const expectedAmount = normalizePositiveInteger(invoice.amount);
   const actualAmount = normalizePositiveInteger(totalAmount);
-  const normalizedExpectedCurrency = normalizeString(expectedCurrency);
-  const normalizedCurrency = normalizeString(currency);
   return (
-    normalizedExpectedCurrency != null
-    && normalizedCurrency != null
-    && normalizedCurrency === normalizedExpectedCurrency
+    invoice.payment_source === 'stars'
+    && invoice.currency === 'XTR'
+    && normalizeString(currency) === 'XTR'
     && expectedAmount != null
     && actualAmount != null
     && actualAmount === expectedAmount
@@ -98,28 +95,14 @@ export function normalizePaymentSource(
   return normalized as PaymentSource;
 }
 
-export function resolveInvoiceAction(
+export function invoiceSubscriptionTier(payload: Record<string, unknown> | null | undefined): 'base' | 'full' {
+  return payload?.subscription_tier === 'full' ? 'full' : 'base';
+}
+
+function invoiceActionForKind(
   payload: Record<string, unknown>,
-  rowActionKind: string | null | undefined,
+  actionKind: ResolvedInvoiceAction['action_kind'],
 ): ResolvedInvoiceAction | null {
-  const payloadActionKind = normalizePaymentActionKind(
-    typeof payload.action_kind === "string" ? payload.action_kind : null,
-  );
-  const normalizedRowActionKind = normalizePaymentActionKind(rowActionKind);
-
-  if (
-    normalizedRowActionKind
-    && payloadActionKind
-    && normalizedRowActionKind !== payloadActionKind
-  ) {
-    return null;
-  }
-
-  const actionKind = normalizedRowActionKind ?? payloadActionKind;
-  if (!actionKind) {
-    return null;
-  }
-
   if (actionKind === "photo_payment") {
     return {
       action_kind: actionKind,
@@ -178,23 +161,19 @@ export function resolveInvoiceActionResult(
   if (rawPayloadActionKind && !payloadActionKind) {
     return { action: null, reason: "invoice_action_kind_invalid" };
   }
-  if (normalizeString(rowActionKind) && !rowActionKindNormalized) {
-    return { action: null, reason: "invoice_action_kind_invalid" };
-  }
   if (!rowActionKindNormalized) {
     return { action: null, reason: "invoice_action_kind_invalid" };
   }
   if (
-    rowActionKindNormalized
-    && payloadActionKind
+    payloadActionKind
     && rowActionKindNormalized !== payloadActionKind
   ) {
     return { action: null, reason: "invoice_action_kind_mismatch" };
   }
 
-  const action = resolveInvoiceAction(payload, rowActionKind);
+  const action = invoiceActionForKind(payload, rowActionKindNormalized);
   if (!action) {
-    if ((rowActionKindNormalized ?? payloadActionKind) === "feature_payment") {
+    if (rowActionKindNormalized === "feature_payment") {
       return { action: null, reason: "feature_key_invalid" };
     }
     return { action: null, reason: "invoice_action_kind_invalid" };
@@ -306,9 +285,8 @@ export function validatePrecheckout(
   }
 
   if (
-    !hasExpectedPaymentDetails(
-      tokenRow.amount,
-      tokenRow.currency,
+    !hasExpectedStarsPaymentDetails(
+      tokenRow,
       normalizeString(paymentCurrency),
       normalizeNonNegativeInteger(paymentTotalAmount),
     )

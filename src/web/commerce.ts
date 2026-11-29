@@ -2,6 +2,8 @@ import { MediaCommerceDecisionService } from '../application/mediaCommerceDecisi
 import {PaymentProviderRegistry} from '../payments/providers.js';
 import {buildWebQuote,recoverPending,notification,purchase,status,type PurchaseInput} from '../modules/commerce/webPurchases.js';
 export type {PurchaseInput} from '../modules/commerce/webPurchases.js';
+import {webVideoAvailability} from '../modules/access/videoEligibility.js';
+import {hasSceneFeatureGift} from '../modules/access/webEntitlements.js';
 import {eligibleWebUpgrade} from '../modules/access/webUpgradeEligibility.js';
 import {requestVideo} from '../modules/media/webMediaActions.js';
 import {publicPurchase} from './commercePresentation.js';
@@ -28,11 +30,11 @@ export class WebCommerceService {
   this.quote=buildWebQuote.bind(null,repository,this.plans.bind(this));
   this.recoverPending=recoverPending.bind(null,repository);
   this.notification=notification.bind(null,repository,providers);
-  this.purchase=purchase.bind(null,repository,providers,this.consent.bind(this),this.plans.bind(this),this.allowedProviders.bind(this),publicPurchase);
+  this.purchase=purchase.bind(null,repository,providers,this.consent.bind(this),this.plans.bind(this),publicPurchase);
   this.status=status.bind(null,repository,providers,publicPurchase);
   this.requestVideo=requestVideo.bind(null,repository,this.consent.bind(this));
  }
- private async allowedProviders(userId:string):Promise<string[]> {
+ private async visibleProviders(userId:string):Promise<string[]> {
   if(!this.localization)return this.providers.list('web');
   const profile=await this.accounts.getMe(userId);
   const configured=await this.localization.getPaymentMethods(profile.language,'web');
@@ -65,14 +67,19 @@ export class WebCommerceService {
   const chatId=context?.chat_id??null;
   const plans=await this.plans(userId,chatId);
   const rights=await this.repository.getEntitlements(userId);
-  const providers=await this.allowedProviders(userId);
-  return {products:plans.map(p=>{
+  const providers=await this.visibleProviders(userId);
+  const visiblePlans=plans.filter(p=>p.feature_key!=='fast_scene_skip'||context?.scene_mode==='fast');
+  return {products:visiblePlans.map(p=>{
    const upgrade=p.subscription_tier==='full'?eligibleWebUpgrade(p,rights):null;
-   const free=p.free_available??Boolean(context?.scene_session_id&&(
-    (p.feature_key==='scene_unlock'&&Number(rights.balances?.free_scene_unlocks)>0)||
-    (p.feature_key==='fast_scene_skip'&&context.scene_mode==='fast'&&Number(rights.balances?.free_fast_scene_skips)>0)
-   ));
-   return {...(p.kind==='feature'?{free_available:free}:{}),sku:p.sku,kind:p.kind,title:p.title,description:p.description,price:p.amount_rub==null?null:{amount:String(p.amount_rub),currency:'RUB'},original_price:p.original_amount_rub==null?null:{amount:String(p.original_amount_rub),currency:'RUB'},promo_key:p.promo_key,subscription_days:p.subscription_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,purchase_variant:p.purchase_variant,scene_session_id:p.scene_session_id??(p.kind==='feature'?context?.scene_session_id??undefined:undefined),discount_percent:p.discount_percent,requires_chat:p.kind!=='subscription',upgrade:upgrade&&upgrade.amount_rub!=null&&upgrade.amount_rub>0?{subscription_change:'upgrade',base_sku:upgrade.base_sku,price:{amount:String(upgrade.amount_rub),currency:'RUB'},days:30}:null,providers:p.amount_rub==null?[]:providers};
+   const free=p.free_available??Boolean(context?.scene_session_id&&hasSceneFeatureGift(p.feature_key,rights.balances));
+   const action=p.kind!=='subscription'?undefined
+    : !rights.subscription_active?'new'
+    : p.sku===rights.subscription_sku?'renew'
+    : !rights.full_active&&p.subscription_tier==='full'?(upgrade&&Number(upgrade.amount_rub)>0?'upgrade':'new')
+    : undefined;
+   const panel=context!=null && (p.kind==='subscription'?p.show_in_panel!==false && (action==='new'||action==='upgrade')
+    : ['scene_unlock','video_unlock','video_pass'].includes(p.feature_key??''));
+   return {show_in_panel:panel,...(action?{subscription_action:action}:{}),...(p.kind==='feature'?{free_available:free}:{}),sku:p.sku,kind:p.kind,title:p.title,description:p.description,price:p.amount_rub==null?null:{amount:String(p.amount_rub),currency:'RUB'},original_price:p.original_amount_rub==null?null:{amount:String(p.original_amount_rub),currency:'RUB'},promo_key:p.promo_key,subscription_days:p.subscription_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,purchase_variant:p.purchase_variant,scene_session_id:p.scene_session_id??(p.kind==='feature'?context?.scene_session_id??undefined:undefined),discount_percent:p.discount_percent,requires_chat:p.kind!=='subscription',upgrade:upgrade&&upgrade.amount_rub!=null&&upgrade.amount_rub>0?{subscription_change:'upgrade',base_sku:upgrade.base_sku,price:{amount:String(upgrade.amount_rub),currency:'RUB'},days:30}:null,providers:p.amount_rub==null?[]:providers};
   }),providers,pricing_requires_chat:chatId==null};
  }
  async receiptByClient(userId:string,clientId:string){
@@ -98,7 +105,7 @@ export class WebCommerceService {
    const state=states.get(media.media_id);
    if(!state)return {...media,animation_available:false};
    const delivery=state.delivery?.source==='web'?state.delivery:null;
-   return {...media,animation_available:Boolean(state.video&&state.scene_active),video_access:state.full_active?'full':state.video_pass_active?'video_pass':null,...(delivery?{video_delivery_id:delivery.delivery_id,video_delivery_status:delivery.status,ready_at:this.repository.videos.publicDelivery(delivery).ready_at}:{})};
+   return {...media,animation_available:webVideoAvailability(state).animation_available,video_access:state.full_active?'full':state.video_pass_active?'video_pass':null,...(delivery?{video_delivery_id:delivery.delivery_id,video_delivery_status:delivery.status,ready_at:this.repository.videos.publicDelivery(delivery).ready_at}:{})};
   })};
  }
  async videoAvailability(userId:string,code:string,mediaId:string){
@@ -106,7 +113,7 @@ export class WebCommerceService {
   const offer=await this.repository.getOffer(userId,code,mediaId);
   if(!offer)throw new WebError(404,'media_offer_not_found');
   const state=await this.repository.videos.context(offer);
-  return {media_id:mediaId,animation_available:Boolean(state.video&&state.scene_active),video_id:state.video?.video_id??null,full_active:state.full_active,video_pass_active:state.video_pass_active,gift_available:Boolean(state.gift_available),panel_delivered:state.panel_delivered,scene_session_id:offer.scene_session_id,...(state.delivery?.source==='web'?{delivery:this.repository.videos.publicDelivery(state.delivery)}:{})};
+  return {media_id:mediaId,...webVideoAvailability(state),video_id:state.video?.video_id??null,full_active:state.full_active,video_pass_active:state.video_pass_active,gift_available:Boolean(state.gift_available),panel_delivered:state.panel_delivered,scene_session_id:offer.scene_session_id,...(state.delivery?.source==='web'?{delivery:this.repository.videos.publicDelivery(state.delivery)}:{})};
  }
  async videoAccess(userId:string,id:string){
   await this.consent(userId);

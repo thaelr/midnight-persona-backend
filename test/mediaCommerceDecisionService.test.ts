@@ -5022,6 +5022,47 @@ test("payment.confirmed.received retries fulfillment for already paid SBP webhoo
   assert.equal(calls.activateSubscription, 1);
 });
 
+test("replayed SBP confirmation for a late Base payment preserves the paid receipt awaiting review", async () => {
+  const invoice = {
+    token: "old-base-sbp", action_kind: "subscription_payment", sku: "payment_plan_2",
+    payment_source: "sbp" as const, amount: 299, currency: "RUB" as const, external_payment_id: "sbp-late-base",
+    payload_json: { action_kind: "subscription_payment", subscription_days: 14, subscription_sku: "payment_plan_2" },
+  };
+  let status = "invoice_sent";
+  let failureReason: string | null = null;
+  const { service, calls } = createRepository({
+    async loadInvoiceTokenByExternalPaymentId(id) {
+      assert.equal(id, invoice.external_payment_id);
+      return buildLoadedInvoiceToken({ ...invoice, status, failure_reason: failureReason });
+    },
+    async markInvoicePaid() {
+      calls.markInvoicePaid++;
+      status = "paid";
+      return buildPaidInvoiceToken(invoice);
+    },
+    async activateSubscription() {
+      assert.equal(status, "paid");
+      failureReason = "paid_subscription_requires_review";
+      return 0;
+    },
+    async loadInvoiceToken(token, chatId) {
+      assert.equal(token, invoice.token);
+      assert.equal(chatId, 101);
+      return buildLoadedInvoiceToken({ ...invoice, status, failure_reason: failureReason });
+    },
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await service.evaluate(buildRequest({ interaction_mode: null, event_type: "payment.confirmed.received",
+      payment_source: "sbp", external_payment_id: invoice.external_payment_id, payment_currency: "RUB", provider_payment_amount: 299 }));
+    assert.equal(response.operation, "video_payment_review_required");
+    assert.equal(response.payment_kind, "subscription");
+    assert.equal(response.payment_token, invoice.token);
+    assert.equal(response.reason, "paid_subscription_requires_review");
+  }
+  assert.equal(calls.markInvoicePaid, 1);
+  assert.equal(status, "paid");
+});
+
 test("payment_success rejects ownership mismatch", async () => {
   const { service, calls } = createRepository({
     async loadInvoiceToken(token, chatId) {
@@ -5049,6 +5090,23 @@ test("payment_success rejects ownership mismatch", async () => {
   assert.equal(result.operation, "noop");
   assert.equal(result.reason, "invoice_not_found");
   assert.equal(calls.markInvoicePaid, 0);
+});
+
+test("Stars precheckout and confirmation leave matching RUB amounts on SBP receipts untouched", async () => {
+  let status = 'invoice_sent';
+  const {service, calls} = createRepository({
+    async loadInvoiceToken() { return buildLoadedInvoiceToken({payment_source:'sbp',currency:'RUB',amount:10,status}); },
+  });
+  const request = {interaction_mode:null,chat_id:101,invoice_payload:'inv_payload',payment_currency:'RUB',payment_total_amount:10};
+  const checked = await service.evaluate(buildRequest({...request,event_type:'payment.pre_checkout.received',pre_checkout_query_id:'check'}));
+  assert.equal(checked.precheckout_ok,false);
+  assert.equal(checked.reason,'payment_details_mismatch');
+  assert.equal(calls.storePrecheckoutResult,0);
+  status='paid';
+  const confirmed=await service.evaluate(buildRequest({...request,event_type:'payment.success.received',telegram_payment_charge_id:'receipt'}));
+  assert.equal(confirmed.operation,'noop');
+  assert.equal(confirmed.reason,'payment_details_mismatch');
+  assert.equal(calls.markInvoicePaid,0);
 });
 
 test("payment_success treats sibling-paid Stars invoice as status conflict", async () => {
@@ -9488,6 +9546,21 @@ test("SBP state-change zero rows reload predecessor and follows persisted succes
 
   assert.equal(checkoutUrl, "https://sbp.example/existing-successor");
   assert.equal(calls.markSbpInvoiceExpired, 1);
+  assert.equal(calls.createSbpPayment, 0);
+});
+
+test("SBP refuses an unusable saved checkout without replacing the payment", async () => {
+  const token = "existing-sbp-checkout";
+  const { service, calls } = createRepository({
+    async loadStoredInvoiceTokens() {
+      return [buildStoredInvoiceToken({
+        token, payment_source: "sbp", action_kind: "subscription_payment", sku: "payment_plan_2",
+        amount: 199, currency: "RUB", external_payment_id: "original",
+        checkout_url: "http://bank.example/pay", payload_json: buildSbpSubscriptionPayload("offer"),
+      })];
+    },
+  });
+  await assert.rejects(() => service.resolveSbpCheckout(token), {code: "sbp_payment_creation_failed"});
   assert.equal(calls.createSbpPayment, 0);
 });
 

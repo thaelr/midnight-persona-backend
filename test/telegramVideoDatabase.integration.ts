@@ -46,6 +46,155 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
     const loaded=await repo.loadInvoiceToken(token,chatId);assert.ok(loaded);
     return service.evaluate({event_type:'payment.success.received',chat_id:chatId,invoice_payload:token,payment_currency:'XTR',payment_total_amount:loaded.amount!,telegram_payment_charge_id:'fixture-charge-'+token,provider_payment_charge_id:'fixture-provider-'+token});
   };
+  await t.test('Base invoice creation waits for a concurrent Full activation and rechecks before writing',async()=>{
+    const f=await fixture();
+    let offer!: ReturnType<typeof service.evaluate>;
+    await db.begin(async tx=>{
+      const [connection]=await tx`SELECT pg_backend_pid() AS pid`;
+      await tx`UPDATE public.users SET subscription_sku='tg_full',subscription_until=now()+interval '30 days',
+        subscription_tier='full',subscription_tier_sku='tg_full' WHERE user_id=${f.userId}`;
+      offer=service.evaluate({interaction_mode:'subscription_offer',chat_id:f.chatId,scene_session_id:f.scene,
+        subscription_offer_reason:'subscription_command',idempotency_key:'base-race-'+randomUUID()});
+      // Plain quote reads still see Base as purchasable while this Full update is uncommitted.
+      const deadline=Date.now()+5000;
+      let waiting=false;
+      while(!waiting && Date.now()<deadline){
+        const [result]=await db`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+          WHERE ${connection!.pid}::integer = ANY(pg_blocking_pids(pid)) AND query LIKE '%FOR SHARE%') AS waiting`;
+        waiting=result!.waiting===true;
+        if(!waiting)await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      assert.ok(waiting,'invoice persistence waited for the account lock');
+    });
+    assert.ok(!(await offer).subscription_offer_items?.some(item=>item.sku==='tg_base'));
+    const [count]=await db`SELECT count(*)::int AS n FROM public.interaction_tokens
+      WHERE chat_id=${f.chatId} AND sku='tg_base' AND kind='invoice_payload'`;
+    assert.equal(count!.n,0);
+  });
+  await t.test('a stopped worker retains a confirmed Base conflict and the original charge across Full expiry',async()=>{
+    const f=await fixture();
+    const menu=await service.evaluate({interaction_mode:'subscription_offer',chat_id:f.chatId,scene_session_id:f.scene,
+      subscription_offer_reason:'subscription_command',idempotency_key:'claim-before-crash-'+randomUUID()});
+    await service.evaluate({interaction_mode:'finalize_subscription_offer',chat_id:f.chatId,offer_message_id:f.panel,
+      subscription_invoice_tokens:menu.subscription_invoice_tokens});
+    const option=menu.subscription_offer_items?.find(item=>item.sku==='tg_base')?.payment_options.find(item=>item.source==='stars');
+    assert.ok(option);
+    const legacyPayload='legacy-'+randomUUID();
+    await db`UPDATE public.interaction_tokens SET telegram_invoice_payload=${legacyPayload},payload_json=payload_json-'subscription_tier'
+      WHERE token=${option.token}`;
+    const precheckout=await service.evaluate({event_type:'payment.pre_checkout.received',chat_id:f.chatId,invoice_payload:legacyPayload,
+      pre_checkout_query_id:'legacy-check',payment_currency:'XTR',payment_total_amount:option.amount});
+    assert.equal(precheckout.precheckout_ok,true);
+    await db`UPDATE public.users SET subscription_sku='tg_full',subscription_until=now()+interval '30 days',
+      subscription_tier='full',subscription_tier_sku='tg_full' WHERE user_id=${f.userId}`;
+    const claim={token:option.token,chat_id:f.chatId,expected_kind:'invoice_payload',expected_action_kind:'subscription_payment',
+      payment_source:'stars' as const,telegram_payment_charge_id:'original-'+randomUUID(),payment_currency:'XTR',payment_total_amount:option.amount};
+    assert.equal(await repo.markInvoicePaid({...claim,payment_total_amount:option.amount+1}),null);
+    assert.equal((await repo.loadInvoiceToken(option.token,f.chatId))?.status,'invoice_sent');
+    assert.equal((await repo.markInvoicePaid(claim))?.status,'paid');
+    assert.equal((await repo.loadInvoiceToken(option.token,f.chatId))?.failure_reason,'paid_subscription_requires_review');
+    // No fulfillment call took place before this restart.
+    await db`UPDATE public.users SET subscription_until=now()-interval '1 day' WHERE user_id=${f.userId}`;
+    assert.equal(await repo.markInvoicePaid({...claim,telegram_payment_charge_id:'other-'+randomUUID()}),null);
+    assert.equal((await pay(f.chatId,legacyPayload)).reason,'paid_subscription_requires_review');
+    const [stored]=await db`SELECT status,telegram_payment_charge_id,fulfilled_at FROM public.interaction_tokens WHERE token=${option.token}`;
+    assert.deepEqual({...stored},{status:'paid',telegram_payment_charge_id:claim.telegram_payment_charge_id,fulfilled_at:null});
+  });
+  await t.test('a bound SBP Base checkout closes during Full and its later provider confirmation remains paid for review',async(st)=>{
+    const {config}=await import('../src/config.js');
+    const sbp=config.SBP_ENABLED,publicUrl=config.GATEWAY_PUBLIC_URL;
+    config.SBP_ENABLED=true;config.GATEWAY_PUBLIC_URL='https://merchant.invalid';
+    st.after(()=>{config.SBP_ENABLED=sbp;config.GATEWAY_PUBLIC_URL=publicUrl;});
+    const f=await fixture();
+    const menu=await service.evaluate({interaction_mode:'subscription_offer',chat_id:f.chatId,scene_session_id:f.scene,
+      subscription_offer_reason:'subscription_command',idempotency_key:'sbp-base-'+randomUUID()});
+    await service.evaluate({interaction_mode:'finalize_subscription_offer',chat_id:f.chatId,offer_message_id:f.panel,
+      subscription_invoice_tokens:menu.subscription_invoice_tokens});
+    const option=menu.subscription_offer_items?.find(item=>item.sku==='tg_base')?.payment_options.find(item=>item.source==='sbp');
+    assert.ok(option);
+    assert.equal(await service.resolveSbpCheckout(option.token),'https://provider.invalid/pay/'+option.token);
+    const before=await repo.loadInvoiceToken(option.token,f.chatId);
+    assert.ok(before?.external_payment_id);
+    await db`UPDATE public.users SET subscription_sku='tg_full',subscription_until=now()+interval '30 days',
+      subscription_tier='full',subscription_tier_sku='tg_full' WHERE user_id=${f.userId}`;
+    await assert.rejects(service.resolveSbpCheckout(option.token),{code:'sbp_invoice_not_payable'});
+    const confirm=(externalId:string)=>service.evaluate({event_type:'payment.confirmed.received',external_payment_id:externalId,
+      payment_source:'sbp',payment_currency:'RUB',provider_payment_amount:option.amount});
+    assert.equal((await confirm('unknown-'+randomUUID())).reason,'payment_not_found');
+    assert.equal((await repo.loadInvoiceToken(option.token,f.chatId))?.status,'invoice_sent');
+    const received=await confirm(before.external_payment_id);
+    assert.equal(received.reason,'paid_subscription_requires_review');
+    assert.equal(received.payment_token,option.token);
+    const retry={token:option.token,kind:'invoice_payload',chat_id:f.chatId,scene_session_id:null,turn_no:null,scene_turn_no:null,
+      action_kind:'subscription_payment',sku:'tg_base',payload_json:before.payload_json!,payment_source:'sbp' as const,amount:option.amount,
+      currency:'RUB' as const,amount_xtr:null,telegram_invoice_payload:null,checkout_url:null,expires_at:null,
+      invoice_title:option.title,invoice_description:option.description,invoice_label:option.label,invoice_button_text:option.button_text};
+    const [stored]=await repo.upsertInvoiceTokens([retry,{...retry,token:option.token+'-retry'}]);
+    assert.equal(stored?.token,option.token);
+    assert.equal(stored.stored,false);
+    assert.equal(stored.status,'paid');
+    assert.equal(stored.external_payment_id,before.external_payment_id);
+    assert.equal((await repo.loadInvoiceToken(option.token+'-retry',f.chatId))?.found,false);
+    await db`UPDATE public.users SET subscription_until=now()-interval '1 day' WHERE user_id=${f.userId}`;
+    assert.equal((await confirm(before.external_payment_id)).reason,'paid_subscription_requires_review');
+    const receipt=await repo.loadInvoiceToken(option.token,f.chatId);
+    assert.equal(receipt?.status,'paid');
+    assert.equal(receipt?.external_payment_id,before.external_payment_id);
+    assert.equal(receipt?.failure_reason,'paid_subscription_requires_review');
+  });
+  await t.test('old Base invoices respect Full before Stars payment and retain a late payment for review',async()=>{
+    const {config}=await import('../src/config.js');
+    for(const alreadyApproved of [false,true]){
+      const f=await fixture();
+      const menu=await service.evaluate({interaction_mode:'subscription_offer',chat_id:f.chatId,telegram_chat_id:f.telegram,
+        scene_session_id:f.scene,subscription_offer_reason:'subscription_command',idempotency_key:'base-before-full-'+randomUUID()});
+      await service.evaluate({interaction_mode:'finalize_subscription_offer',chat_id:f.chatId,offer_message_id:f.panel,
+        subscription_invoice_tokens:menu.subscription_invoice_tokens});
+      const option=menu.subscription_offer_items?.find(item=>item.sku==='tg_base')?.payment_options.find(item=>item.source==='stars');
+      assert.ok(option);
+      const precheckout=()=>service.evaluate({event_type:'payment.pre_checkout.received',chat_id:f.chatId,invoice_payload:option.token,
+        pre_checkout_query_id:'pre-'+randomUUID(),payment_currency:'XTR',payment_total_amount:option.amount});
+      if(alreadyApproved)assert.equal((await precheckout()).precheckout_ok,true);
+      const [full]=await db`UPDATE public.users SET subscription_sku='tg_full',subscription_until=now()+interval '30 days',
+        subscription_tier='full',subscription_tier_sku='tg_full' WHERE user_id=${f.userId} RETURNING subscription_until::text`;
+      const enabled=config.MEDIA_VIDEO_ENABLED;
+      config.MEDIA_VIDEO_ENABLED=false;
+      try{
+        if(!alreadyApproved){
+          const cta=menu.commerce_ui?.products.find(item=>item.sku==='tg_base')?.callback_data;
+          assert.ok(cta);
+          const selected=await service.evaluate({event_type:'callback_query.received',chat_id:f.chatId,telegram_chat_id:f.telegram,
+            inbound_message_id:f.panel,callback_data:cta});
+          assert.equal(selected.reason,'commerce_screen_stale');
+          assert.equal(selected.commerce_ui?.payment_options,undefined);
+          const rejected=await precheckout();
+          assert.equal(rejected.precheckout_ok,false);
+          assert.equal(rejected.reason,'subscription_offer_not_active');
+          const baseInvoiceCount=async()=>Number((await db`SELECT count(*) FROM public.interaction_tokens
+            WHERE chat_id=${f.chatId} AND kind='invoice_payload' AND sku='tg_base'`)[0]!.count);
+          const before=await baseInvoiceCount();
+          const fresh=await service.evaluate({interaction_mode:'subscription_offer',chat_id:f.chatId,
+            scene_session_id:f.scene,subscription_offer_reason:'subscription_command',idempotency_key:'after-full-'+randomUUID()});
+          assert.ok(!fresh.subscription_offer_items?.some(item=>item.sku==='tg_base'));
+          assert.equal(await baseInvoiceCount(),before);
+          continue;
+        }
+        const result=await pay(f.chatId,option.token);
+        assert.equal(result.operation,'video_payment_review_required',result.reason??undefined);
+        assert.equal(result.reason,'paid_subscription_requires_review');
+        assert.equal(result.payment_token,option.token);
+        const [account]=await db`SELECT subscription_sku,subscription_tier,subscription_until::text FROM public.users WHERE user_id=${f.userId}`;
+        assert.deepEqual({...account},{subscription_sku:'tg_full',subscription_tier:'full',subscription_until:full!.subscription_until});
+        await db`UPDATE public.users SET subscription_until=now()-interval '1 day' WHERE user_id=${f.userId}`;
+        const repeated=await pay(f.chatId,option.token);
+        assert.equal(repeated.reason,'paid_subscription_requires_review');
+        const [invoice]=await db`SELECT status,failure_reason,paid_at IS NOT NULL AS paid,fulfilled_at FROM public.interaction_tokens WHERE token=${option.token}`;
+        assert.deepEqual({...invoice},{status:'paid',failure_reason:'paid_subscription_requires_review',paid:true,fulfilled_at:null});
+        const [expired]=await db`SELECT subscription_sku,subscription_until<now() AS expired FROM public.users WHERE user_id=${f.userId}`;
+        assert.deepEqual({...expired},{subscription_sku:'tg_full',expired:true});
+      }finally{config.MEDIA_VIDEO_ENABLED=enabled;}
+    }
+  });
   await t.test('paid unlock freezes original scene/video/panel and duplicate confirmation produces one delivery',async()=>{
     const f=await fixture();const options=await callback(f);assert.equal(options.operation,'video_ui_ready');
     const selected=await service.evaluate({event_type:'callback_query.received',chat_id:f.chatId,telegram_chat_id:f.telegram,inbound_message_id:f.panel,
@@ -148,7 +297,7 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
     const context=await service.evaluate({interaction_mode:'video_context',chat_id:f.chatId,telegram_chat_id:f.telegram,scene_session_id:f.scene,media_signature:f.signature,panel_message_id:f.panel});
     assert.equal(context.video?.consumed,true);assert.equal(context.video?.animate_callback_data,undefined);
   });
-  await t.test('PAY-01/02/03: every configured commerce product uses the permitted RU or EN methods and immutable provider amounts',async(st)=>{
+  await t.test('PAY-01/02/03: RU and EN can execute both enabled providers at their immutable invoice amounts',async(st)=>{
     const {config}=await import('../src/config.js');
     const origSbp=config.SBP_ENABLED,origUrl=config.GATEWAY_PUBLIC_URL;
     config.SBP_ENABLED=true;config.GATEWAY_PUBLIC_URL='https://merchant.invalid';
@@ -164,7 +313,7 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
       const check=async(key:string,response:Awaited<ReturnType<typeof click>>)=>{
         assert.equal(response.commerce_ui?.step,'payment',language+' '+key+' '+response.reason);
         const options=response.commerce_ui!.payment_options!;
-        assert.deepEqual(options.map(o=>o.source).sort(),language==='ru'?['sbp','stars']:['stars'],language+' '+key);
+        assert.deepEqual(options.map(o=>o.source).sort(),['sbp','stars'],language+' '+key);
         for(const opt of options){
           const [stored]=await db`SELECT chat_id,action_kind,payload_json,amount,currency FROM public.interaction_tokens WHERE token=${opt.token}`;
           assert.equal(Number(stored!.chat_id),f.chatId);assert.equal(stored!.amount,opt.amount);assert.equal(stored!.currency,opt.currency);

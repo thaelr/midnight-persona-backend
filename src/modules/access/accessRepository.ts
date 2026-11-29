@@ -1,6 +1,26 @@
 import { config } from '../../config.js';
+import type { TransactionSql } from 'postgres';
 import { parseStrictJsonObject } from '../../mediaCommerceRepository/shared.js';
 import type { ActivateSceneAccessInput, ActivateSubscriptionInput, LoadFreeCreditsResult, QueryClient, RedeemFreeActionResult, SceneAccessStatus, SceneAccessStatusInput } from '../../mediaCommerceRepository/shared.js';
+
+export async function lockFullSubscriptionState(tx: TransactionSql, chatIds: number[]): Promise<Map<number, boolean>> {
+  // Chat -> account, in a stable order across chats, matches subscription fulfillment.
+  const chats = await tx<{chat_id: string; user_id: string}[]>`
+    SELECT chat_id, user_id FROM public.chat_state WHERE chat_id = ANY(${chatIds}::bigint[])
+    ORDER BY chat_id FOR SHARE`;
+  const userIds = [...new Set(chats.map(chat => chat.user_id))];
+  const accounts = await tx<{user_id: string; full_active: boolean}[]>`
+    SELECT user_id, COALESCE(subscription_until > now() AND subscription_tier = 'full'
+      AND subscription_tier_sku = subscription_sku, FALSE) AS full_active
+    FROM public.users WHERE user_id = ANY(${userIds}::text[]) ORDER BY user_id FOR SHARE`;
+  const rights = new Map(accounts.map(account => [account.user_id, account.full_active]));
+  const byChat = new Map<number, boolean>();
+  for (const chat of chats) {
+    const full = rights.get(chat.user_id);
+    if (full !== undefined) byChat.set(Number(chat.chat_id), full);
+  }
+  return byChat;
+}
 
 export function validateRedeemResult(
     row: RedeemFreeActionResult | null,
@@ -63,6 +83,8 @@ export async function loadSceneAccessStatus(query: QueryClient, input: SceneAcce
           account.subscription_until IS NOT NULL
           AND account.subscription_until > now()
         ) AS subscription_active,
+        COALESCE(account.subscription_until > now() AND account.subscription_tier = 'full'
+          AND account.subscription_tier_sku = account.subscription_sku, FALSE) AS full_active,
         COALESCE((SELECT e.scene_access_active FROM app_private.scene_entitlements(css.chat_id,css.scene_session_id) e), FALSE) AS scene_access_active,
         css.scene_access_payment_token,
         (

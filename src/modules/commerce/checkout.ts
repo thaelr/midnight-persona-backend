@@ -3,19 +3,20 @@ import type { VideoCommerceRepository } from '../media/videoRepository.js';
 import { config } from '../../config.js';
 import { getMediaPaymentMethods } from '../../mediaLocalization.js';
 import { isMaintenanceBlocked } from '../../maintenance.js';
-import { INVOICE_PAYLOAD_KIND, normalizeFeatureKeyValue, normalizePaymentActionKind, normalizePaymentSource, resolveInvoiceActionResult } from './paymentFlow.js';
+import { INVOICE_PAYLOAD_KIND, invoiceSubscriptionTier, normalizeFeatureKeyValue, normalizePaymentActionKind, normalizePaymentSource, resolveInvoiceActionResult } from './paymentFlow.js';
 import { INVOICE_TTL_MS, isExpired, normalizePositiveInteger, normalizeString, parseJsonObject } from '../../mediaCommerce/utils.js';
 import { parseStrictJsonObject } from '../../mediaCommerceRepository/shared.js';
 import type { UpsertInvoiceTokenInput } from '../../mediaCommerceRepository/shared.js';
 import { TelegramStarsInvoiceError } from '../../payments/stars.js';
 import type { StarsInvoiceClient } from '../../payments/stars.js';
-import { SbpPaymentError } from '../../payments/sbp.js';
+import { normalizeSbpCheckoutUrl, SbpPaymentError } from '../../payments/sbp.js';
 import type { SbpPaymentClient, SbpTransactionStatus } from '../../payments/sbp.js';
 import type { StoredInvoiceToken, LoadedInvoiceToken } from '../../mediaCommerceTypes.js';
 import { MediaCommerceOperationError, runOperation, runRepositoryOperation } from '../../mediaCommerce/operations.js';
 import type { OperationLogContext } from '../../mediaCommerce/operations.js';
 import type { MediaRepository } from '../../mediaCommerce/repositoryContract.js';
 import { videoInvoiceAllowed } from '../access/videoEligibility.js';
+import { baseConflictsWithFull } from '../access/webUpgradeEligibility.js';
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -219,7 +220,7 @@ export async function canCreateSbpSuccessor(repository: MediaRepository, videos:
           sku: normalizeString(row.sku),
           invoice_status: normalizeString(row.status),
         },
-        () => repository.loadActiveSubscriptionOfferId(row.chat_id),
+        () => repository.loadActiveSubscriptionOfferId(row.chat_id, invoiceSubscriptionTier(payload)),
       );
       return activeOfferId === offerId;
     }
@@ -851,12 +852,21 @@ export async function resolveSbpCheckout(repository: MediaRepository, sbpClient:
     }
 
     const payload=parseJsonObject(resolvedRow.payload_json)??{};
+    if (resolveInvoiceActionResult(payload, resolvedRow.action_kind).action?.payment_kind === 'subscription' &&
+        invoiceSubscriptionTier(payload) === 'base') {
+      const rights = await runRepositoryOperation('sbpRedirect.loadSceneAccessStatus', {
+        chat_id: resolvedRow.chat_id, payment_kind: 'subscription', sku: resolvedRow.sku, invoice_status: resolvedRow.status,
+      }, () => repository.loadSceneAccessStatus({chat_id: resolvedRow.chat_id, scene_session_id: null}));
+      if (baseConflictsWithFull('base', rights?.full_active === true)) {
+        throw new MediaCommerceOperationError('Base is unavailable during Full', 'sbpRedirect.validateCheckoutEligibility', 'sbp_invoice_not_payable');
+      }
+    }
     if(['video_unlock','video_pass','scene_unlock'].includes(String(payload.feature_key)) &&
       !await canCreateSbpSuccessor(repository, videos, resolvedRow,'sbpRedirect')){
       throw new MediaCommerceOperationError('Product is no longer available','sbpRedirect.validateCheckoutEligibility','sbp_invoice_not_payable');
     }
     const ready = await ensureSbpCheckout(repository, sbpClient, videos, uncertainSbpCheckouts, resolvedRow, "sbpRedirect");
-    const checkoutUrl = normalizeString(ready.checkout_url);
+    const checkoutUrl = normalizeSbpCheckoutUrl(ready.checkout_url);
     if (!checkoutUrl) {
       throw new MediaCommerceOperationError(
         "SBP checkout URL was not created",

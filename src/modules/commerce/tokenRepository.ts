@@ -1,4 +1,7 @@
 import type { InteractionTokenRow, LoadedCallbackToken, LoadedInvoiceToken, StoredInvoiceToken } from '../../mediaCommerceTypes.js';
+import type { TransactionSql } from 'postgres';
+import { invoiceSubscriptionTier } from './paymentFlow.js';
+import { lockFullSubscriptionState } from '../access/accessRepository.js';
 import { sql } from '../../db.js';
 import { asJsonValue, parseStrictJsonObject } from '../../mediaCommerceRepository/shared.js';
 import type { QueryClient, SbpCheckoutCreationClaim, UpsertInvoiceTokenBatchInput, UpsertInvoiceTokenInput } from '../../mediaCommerceRepository/shared.js';
@@ -7,6 +10,29 @@ import { MediaRepositoryContractError } from '../../mediaCommerceRepository/erro
 
 export class MediaInteractionTokenRepository {
   constructor(private readonly query: QueryClient) {}
+
+  private async storePayableInvoices(inputs: UpsertInvoiceTokenInput[],
+    store: (query: QueryClient | TransactionSql, items: UpsertInvoiceTokenInput[]) => Promise<StoredInvoiceToken[]>,
+  ): Promise<StoredInvoiceToken[]> {
+    const baseInputs = inputs.filter(item => item.action_kind === 'subscription_payment' && invoiceSubscriptionTier(item.payload_json) === 'base');
+    if (!baseInputs.length) return store(this.query, inputs);
+
+    return this.query.begin(async tx => {
+      const chatIds = [...new Set(baseInputs.map(item => item.chat_id))];
+      const full = await lockFullSubscriptionState(tx, chatIds);
+      const blocked = new Set(baseInputs.filter(item => full.get(item.chat_id) !== false).map(item => item.token));
+      if (!blocked.size) return store(tx, inputs);
+
+      // Existing paid receipts can be recovered even though a fresh Base checkout is prohibited.
+      const receipts = await tx<{token: string; chat_id: string}[]>`
+        SELECT token, chat_id FROM public.interaction_tokens WHERE token = ANY(${[...blocked]}::text[])
+          AND kind = 'invoice_payload' AND action_kind = 'subscription_payment' AND status IN ('paid', 'fulfilled')
+        ORDER BY token FOR SHARE`;
+      const receiptChats = new Map(receipts.map(row => [row.token, Number(row.chat_id)]));
+      const eligible = inputs.filter(item => !blocked.has(item.token) || receiptChats.get(item.token) === item.chat_id);
+      return eligible.length ? store(tx, eligible) : [];
+    });
+  }
 
   private validateInvoiceTokenInput(
     input: UpsertInvoiceTokenInput,
@@ -54,7 +80,7 @@ export class MediaInteractionTokenRepository {
   ): Promise<StoredInvoiceToken | null> {
     const normalizedInput = this.validateInvoiceTokenInput(input);
 
-    const rows = await this.query<StoredInvoiceToken[]>`
+    const rows = await this.storePayableInvoices([normalizedInput], query => query<StoredInvoiceToken[]>`
       SELECT *
       FROM public.media_upsert_invoice_token(
         ${normalizedInput.token}::text,
@@ -79,7 +105,7 @@ export class MediaInteractionTokenRepository {
         ${normalizedInput.invoice_label}::text,
         ${normalizedInput.invoice_button_text}::text
       )
-    `;
+    `);
 
     return rows[0] ?? null;
   }
@@ -93,12 +119,12 @@ export class MediaInteractionTokenRepository {
 
     const normalizedInputs = inputs.map((input) => this.validateInvoiceTokenInput(input));
 
-    return this.query<StoredInvoiceToken[]>`
+    return this.storePayableInvoices(normalizedInputs, (query, items) => query<StoredInvoiceToken[]>`
       SELECT *
       FROM public.media_upsert_invoice_tokens(
-        ${sql.json(asJsonValue(normalizedInputs))}
+        ${sql.json(asJsonValue(items))}
       )
-    `;
+    `);
   }
 
   private async loadInteractionToken(
@@ -275,11 +301,18 @@ export class MediaInteractionTokenRepository {
     return rows[0]?.updated_count ?? 0;
   }
 
-  async loadActiveSubscriptionOfferId(chatId: number): Promise<string | null> {
+  async loadActiveSubscriptionOfferId(chatId: number, tier?: 'base' | 'full'): Promise<string | null> {
     const rows = await this.query<Array<{ active_subscription_offer_id: string | null }>>`
-      SELECT active_subscription_offer_id
-      FROM public.chat_state
-      WHERE chat_id = ${chatId}::bigint
+      SELECT cs.active_subscription_offer_id
+      FROM public.chat_state cs
+      WHERE cs.chat_id = ${chatId}::bigint
+        AND NOT (${tier === 'base'} AND EXISTS (
+          SELECT 1 FROM public.users account
+          WHERE account.user_id = cs.user_id
+            AND account.subscription_until > now()
+            AND account.subscription_tier = 'full'
+            AND account.subscription_tier_sku = account.subscription_sku
+        ))
       LIMIT 1
     `;
 

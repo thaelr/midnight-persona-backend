@@ -2,7 +2,7 @@ import type { VideoCommerceRepository, VideoContext } from '../media/videoReposi
 import { config } from '../../config.js';
 import { getMediaUxCopy } from '../../mediaLocalization.js';
 import { isMaintenanceBlocked } from '../../maintenance.js';
-import { INVOICE_PAYLOAD_KIND, hasExpectedPaymentDetails, normalizePaymentActionKind, normalizePaymentSource, resolveInvoiceActionResult, toPaidInvoiceToken, validatePrecheckout } from './paymentFlow.js';
+import { INVOICE_PAYLOAD_KIND, hasExpectedStarsPaymentDetails, invoiceSubscriptionTier, normalizePaymentActionKind, normalizePaymentSource, resolveInvoiceActionResult, toPaidInvoiceToken, validatePrecheckout } from './paymentFlow.js';
 import type { ResolvedInvoiceAction } from './paymentFlow.js';
 import { buildBaseResponse } from '../../application/mediaCommerce/responseBuilders.js';
 import { normalizeLowerString, normalizeNonNegativeInteger, normalizePositiveInteger, normalizeString, parseJsonArray, parseJsonObject } from '../../mediaCommerce/utils.js';
@@ -112,7 +112,7 @@ export async function evaluatePrecheckout(repository: MediaRepository, videos: V
             sku: normalizeString(tokenRow?.sku),
             invoice_status: normalizeString(tokenRow?.status),
           },
-          () => repository.loadActiveSubscriptionOfferId(chatId),
+          () => repository.loadActiveSubscriptionOfferId(chatId, invoiceSubscriptionTier(payload)),
         );
         if (!offerId || activeOfferId !== offerId) {
           validation = {
@@ -173,7 +173,7 @@ export async function evaluatePrecheckout(repository: MediaRepository, videos: V
       }
     }
 
-    if (tokenRow?.token != null) {
+    if (tokenRow?.token != null && tokenRow.payment_source === 'stars') {
       const token = tokenRow.token;
       await runRepositoryOperation(
         "payment.precheckout.storePrecheckoutResult",
@@ -215,12 +215,27 @@ export async function evaluatePaymentSuccess(repository: MediaRepository, videos
     if (normalizeString(input.event_type) === "payment.canceled.received") {
       return evaluateExternalPaymentCancellation(repository, base, input);
     }
+    const fulfillPaidInvoice: FulfillPaidInvoice = (paidRow, payload, action) => {
+      if (action.payment_kind === 'subscription') {
+        return fulfillSubscriptionPayment(repository, videos, base, paidRow, action);
+      }
+      if (action.payment_kind === 'photo') {
+        return fulfillPhotoPayment(repository, applyMediaActionDecision, base, paidRow, payload);
+      }
+      if (action.feature_key === 'video_unlock' || action.feature_key === 'video_pass') {
+        return fulfillVideoPayment(repository, videos, base, paidRow, payload, action.feature_key);
+      }
+      if (action.feature_key === 'scene_unlock') {
+        return fulfillSceneAccessPayment(repository, loadVideoContext, allowRootButtons, commerceRoot, base, paidRow, payload, action);
+      }
+      return Promise.resolve(buildFeatureFulfillmentResponse(base, paidRow, payload, action));
+    };
     const inputPaymentSource = normalizePaymentSource(input.payment_source);
     if (
       inputPaymentSource === "sbp"
       || normalizeString(input.event_type) === "payment.confirmed.received"
     ) {
-      return evaluateExternalPaymentSuccess(repository, videos, applyMediaActionDecision, loadVideoContext, allowRootButtons, commerceRoot, base, input);
+      return evaluateExternalPaymentSuccess(repository, base, input, fulfillPaidInvoice);
     }
 
     const requestedChatId = normalizePositiveInteger(input.chat_id);
@@ -275,9 +290,8 @@ export async function evaluatePaymentSuccess(repository: MediaRepository, videos
 
     const existingStatus = normalizeString(loaded.status);
     if (
-      !hasExpectedPaymentDetails(
-        loaded.amount,
-        loaded.currency,
+      !hasExpectedStarsPaymentDetails(
+        loaded,
         normalizeString(input.payment_currency),
         normalizeNonNegativeInteger(input.payment_total_amount),
       )
@@ -454,35 +468,7 @@ export async function evaluatePaymentSuccess(repository: MediaRepository, videos
       };
     }
 
-    if (resolvedAction.payment_kind === "subscription") {
-      return fulfillSubscriptionPayment(repository, videos, 
-        base,
-        paidRow,
-        resolvedAction,
-      );
-    }
-
-    if (resolvedAction.payment_kind === "feature") {
-      if (resolvedAction.feature_key === 'video_unlock' || resolvedAction.feature_key === 'video_pass') {
-        return fulfillVideoPayment(repository, videos, base, paidRow, payload, resolvedAction.feature_key);
-      }
-      if (resolvedAction.feature_key === "scene_unlock") {
-        return fulfillSceneAccessPayment(repository, loadVideoContext, allowRootButtons, commerceRoot, 
-          base,
-          paidRow,
-          payload,
-          resolvedAction,
-        );
-      }
-      return buildFeatureFulfillmentResponse(
-        base,
-        paidRow,
-        payload,
-        resolvedAction,
-      );
-    }
-
-    return fulfillPhotoPayment(repository, applyMediaActionDecision, base, paidRow, payload);
+    return fulfillPaidInvoice(paidRow, payload, resolvedAction);
   }
 
 export async function recordSbpProviderEvent(repository: MediaRepository, input: MediaCommerceDecisionRequest,
@@ -693,8 +679,11 @@ export async function evaluateExternalPaymentChargeback(repository: MediaReposit
     };
   }
 
-export async function evaluateExternalPaymentSuccess(repository: MediaRepository, videos: VideoCommerceRepository, applyMediaActionDecision: (base: MediaCommerceDecisionResponse, context: MediaContext) => Promise<MediaCommerceDecisionResponse>, loadVideoContext: (base: MediaCommerceDecisionResponse) => Promise<VideoContext>, allowRootButtons: (root: CommerceUi['return_context'], receipts: unknown[], base: MediaCommerceDecisionResponse) => Promise<void>, commerceRoot: (base: MediaCommerceDecisionResponse, surface: CommerceSurface, ctx?: VideoContext | null, returnContext?: CommerceUi['return_context']) => Promise<MediaCommerceDecisionResponse>, base: MediaCommerceDecisionResponse,
-    input: MediaCommerceDecisionRequest,
+type FulfillPaidInvoice = (paid: PaidInvoiceToken, payload: Record<string, unknown>,
+  action: ResolvedInvoiceAction) => Promise<MediaCommerceDecisionResponse>;
+
+async function evaluateExternalPaymentSuccess(repository: MediaRepository, base: MediaCommerceDecisionResponse,
+    input: MediaCommerceDecisionRequest, fulfillPaidInvoice: FulfillPaidInvoice,
   ): Promise<MediaCommerceDecisionResponse> {
     const externalPaymentId = normalizeString(input.external_payment_id);
 
@@ -974,21 +963,7 @@ export async function evaluateExternalPaymentSuccess(repository: MediaRepository
       };
     }
 
-    if (resolvedAction.payment_kind === "subscription") {
-      return fulfillSubscriptionPayment(repository, videos, base, paidRow, resolvedAction);
-    }
-
-    if (resolvedAction.payment_kind === "feature") {
-      if (resolvedAction.feature_key === 'video_unlock' || resolvedAction.feature_key === 'video_pass') {
-        return fulfillVideoPayment(repository, videos, base, paidRow, payload, resolvedAction.feature_key);
-      }
-      if (resolvedAction.feature_key === "scene_unlock") {
-        return fulfillSceneAccessPayment(repository, loadVideoContext, allowRootButtons, commerceRoot, base, paidRow, payload, resolvedAction);
-      }
-      return buildFeatureFulfillmentResponse(base, paidRow, payload, resolvedAction);
-    }
-
-    return fulfillPhotoPayment(repository, applyMediaActionDecision, base, paidRow, payload);
+    return fulfillPaidInvoice(paidRow, payload, resolvedAction);
   }
 
 export async function fulfillSubscriptionPayment(repository: MediaRepository, videos: VideoCommerceRepository, base: MediaCommerceDecisionResponse,
@@ -1009,6 +984,7 @@ export async function fulfillSubscriptionPayment(repository: MediaRepository, vi
       };
     }
 
+    const tier = invoiceSubscriptionTier(paidRow.payload_json);
     const activatedCount = await runRepositoryOperation(
       "payment.subscription.activateSubscription",
       {
@@ -1017,7 +993,7 @@ export async function fulfillSubscriptionPayment(repository: MediaRepository, vi
         sku: subscriptionSku,
         invoice_status: paidRow.status,
       },
-      () => paidRow.payload_json?.subscription_tier === 'full'
+      () => tier === 'full'
         ? videos.activateFullSubscription(paidRow.token,paidRow.chat_id,subscriptionSku,subscriptionDays,
           paidRow.payload_json?.subscription_change === 'upgrade' ? 'upgrade' : 'renew')
         : repository.activateSubscription({
@@ -1047,6 +1023,12 @@ export async function fulfillSubscriptionPayment(repository: MediaRepository, vi
     }
 
     if (activatedCount <= 0) {
+      const stored = tier === 'base' && await runRepositoryOperation(
+        "payment.subscription.loadActivationOutcome",
+        { chat_id: paidRow.chat_id, payment_kind: "subscription", sku: subscriptionSku, invoice_status: paidRow.status },
+        () => repository.loadInvoiceToken(paidRow.token, paidRow.chat_id),
+      );
+      const review = stored && stored.status === 'paid' && stored.failure_reason === 'paid_subscription_requires_review';
       return {
         ...base,
         chat_id: paidRow.chat_id,
@@ -1059,7 +1041,8 @@ export async function fulfillSubscriptionPayment(repository: MediaRepository, vi
         offer_message_id: normalizePositiveInteger(
           paidRow.telegram_invoice_message_id,
         ),
-        reason: "subscription_already_activated",
+        ...(review && { operation: 'video_payment_review_required', text: renderUx(getMediaUxCopy().video?.duplicate_payment_review) }),
+        reason: review ? "paid_subscription_requires_review" : "subscription_already_activated",
       };
     }
 

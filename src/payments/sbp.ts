@@ -50,6 +50,17 @@ function normalizeText(value: unknown): string | null {
     : null;
 }
 
+export function normalizeSbpCheckoutUrl(value: unknown): string | null {
+  const text = normalizeText(value);
+  if (!text || !/^https:\/\/[^/?#@]+(?:[/?#]|$)/iu.test(text) || /[\\\s\u0000-\u001f\u007f]/u.test(text)) return null;
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseExpiresIn(value: unknown): string | null {
   const raw = normalizeText(value);
   if (!raw) return null;
@@ -109,6 +120,7 @@ export class SbpPaymentAdapter implements SbpPaymentClient {
     try {
       response = await fetch(`${config.SBP_API_BASE_URL}/transaction/process`, {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           "X-MerchantId": config.SBP_MERCHANT_ID as string,
@@ -174,7 +186,7 @@ export class SbpPaymentAdapter implements SbpPaymentClient {
       ? parsedBody as SbpApiPayload
       : null;
     const externalPaymentId = normalizeText(payload?.transactionId);
-    const checkoutUrl = normalizeText(payload?.redirect);
+    const checkoutUrl = normalizeSbpCheckoutUrl(payload?.redirect);
 
     if (!externalPaymentId || !checkoutUrl) {
       throw new SbpPaymentError(
@@ -182,7 +194,6 @@ export class SbpPaymentAdapter implements SbpPaymentClient {
         "response",
         response.status,
         "ambiguous",
-        payload ?? rawBody,
       );
     }
 
@@ -201,6 +212,7 @@ export class SbpPaymentAdapter implements SbpPaymentClient {
     try {
       response = await fetch(`${config.SBP_API_BASE_URL}/transaction/${encodeURIComponent(externalPaymentId)}`, {
         method: "GET",
+        redirect: "error",
         headers: {
           "X-MerchantId": config.SBP_MERCHANT_ID as string,
           "X-Secret": config.SBP_API_SECRET as string,
