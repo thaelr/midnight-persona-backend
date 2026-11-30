@@ -285,12 +285,11 @@ test("media-commerce endpoint returns safe diagnostics for internal errors", asy
   assert.equal("stack" in body, false);
 });
 
-test("public SBP payment endpoint redirects without internal API auth", async (t) => {
+test("public legacy SBP route redirects only for a recorded provider order and never creates a transaction", async (t) => {
   let checkout: {
     checkout_url: string;
     external_payment_id: string;
   } | null = null;
-  let claimHeld = false;
   let createPaymentCalls = 0;
   const token = "subscription:plan:sbp";
   const repository = {
@@ -328,34 +327,6 @@ test("public SBP payment endpoint redirects without internal API auth", async (t
         status: "invoice_sent",
         action_kind: "subscription_payment",
       }];
-    },
-    async claimSbpCheckoutCreation(requestedToken: string, chatId: number) {
-      return {
-        token: requestedToken,
-        chat_id: chatId,
-        checkout_url: checkout?.checkout_url ?? null,
-        external_payment_id: checkout?.external_payment_id ?? null,
-        claim_acquired: checkout == null && !claimHeld
-          ? (claimHeld = true)
-          : false,
-      };
-    },
-    async releaseSbpCheckoutCreation() {
-      claimHeld = false;
-      return 1;
-    },
-    async storeInvoiceLinks(items: Array<{
-      checkout_url?: string | null;
-      external_payment_id?: string | null;
-    }>) {
-      const [item] = items;
-      if (item?.checkout_url && item.external_payment_id) {
-        checkout = {
-          checkout_url: item.checkout_url,
-          external_payment_id: item.external_payment_id,
-        };
-      }
-      return item ? 1 : 0;
     },
     async loadInvoiceToken() {
       return {
@@ -412,10 +383,14 @@ test("public SBP payment endpoint redirects without internal API auth", async (t
   });
   t.after(() => app.close());
 
-  const first = await app.inject({
-    method: "GET",
-    url: "/v1/pay/sbp/subscription%3Aplan%3Asbp",
-  });
+  const url = "/v1/pay/sbp/subscription%3Aplan%3Asbp";
+  const missingOrder = await app.inject({ method: "GET", url });
+  assert.equal(missingOrder.statusCode, 410);
+  assert.deepEqual(missingOrder.json(), { error: "payment_unavailable" });
+  assert.equal(createPaymentCalls, 0);
+
+  checkout = { checkout_url: "https://platega.example/checkout/existing", external_payment_id: "platega-1" };
+  const first = await app.inject({ method: "GET", url });
   const second = await app.inject({
     method: "GET",
     url: "/v1/pay/sbp/subscription%3Aplan%3Asbp",
@@ -425,7 +400,7 @@ test("public SBP payment endpoint redirects without internal API auth", async (t
   assert.equal(first.headers.location, "https://platega.example/checkout/existing");
   assert.equal(second.statusCode, 302);
   assert.equal(second.headers.location, "https://platega.example/checkout/existing");
-  assert.equal(createPaymentCalls, 1);
+  assert.equal(createPaymentCalls, 0);
 });
 
 test("public SBP payment endpoint maps expected checkout states without 500", async (t) => {

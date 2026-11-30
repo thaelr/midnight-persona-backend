@@ -158,7 +158,7 @@ export class LocalizationService {
   ): Promise<ConfiguredPaymentMethod[]> {
     // Telegram's localized payment_methods namespace is presentation policy,
     // not provider eligibility. Commerce applies runtime flags and quote prices.
-    if (channel === "telegram") return ["sbp", "stars"];
+    if (channel === "telegram") return ["stars"];
     const dictionary = await this.getExactNamespace(locale, "payment_methods");
     const configured = dictionary?.[channel];
     const methods = Array.isArray(configured)

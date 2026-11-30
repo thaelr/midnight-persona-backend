@@ -22,7 +22,7 @@ function createApp(overrides: Partial<WebRepositoryContract> = {}) {
     async updateMe(id, patch) { calls.push({ method: "updateMe", args: [id, patch] }); return { ...profile, ...patch }; },
     async confirmAge(id) { calls.push({ method: "confirmAge", args: [id] }); return profile; },
     async acceptTerms(id) { calls.push({ method: "acceptTerms", args: [id] }); return profile; },
-    async listCharacters() { return [{ character_i: 1, name: "Character", description: "Public", image_url: null, gallery_photo_url: null, menu_photo_url: null, scene_start_exposition_text: null, scene_start_greeting_text: null, fast_mode_scene_start_exposition_text: null, fast_mode_scene_start_greeting_text: null, modes: ["roleplay", "fast"], chat_code: chat.chat_code }]; },
+    async listCharacters() { return [{ character_i: 1, name: "Character", age: null, story_title: null, description: "Public", image_url: null, gallery_photo_url: null, menu_photo_url: null, scene_start_exposition_text: null, scene_start_greeting_text: null, fast_mode_scene_start_exposition_text: null, fast_mode_scene_start_greeting_text: null, modes: ["roleplay", "fast"], chat_code: chat.chat_code }]; },
     async getCharacter() { return (await repository.listCharacters(profile.user_id))[0]!; },
     async listChats() { return [chat]; },
     async createChat(id, character, mode, clientId) { calls.push({ method: "createChat", args: [id, character, mode, clientId] }); return { chat, operation: null }; },
@@ -38,7 +38,10 @@ function createApp(overrides: Partial<WebRepositoryContract> = {}) {
     repository,
     authenticator: { async verify(authorization) { if (authorization !== bearer.authorization) throw new WebAuthError(401, "unauthorized"); return identity; } },
     localization: {
-      async getNamespace(locale, namespace) { return { locale, namespace, message: "localized" }; },
+      async getNamespace(locale, namespace) { return { locale, namespace, message: "fallback", inherited: true }; },
+      async getExactNamespace(locale, namespace) {
+        return locale === "en" && namespace === "commerce" ? null : { message: "localized" };
+      },
       async getEnabledLanguages() { return [{ locale: "ru", display_name: "Русский", sort_order: 10 }, { locale: "en", display_name: "English", sort_order: 20 }]; },
       async isEnabledLanguage(locale) { return locale === "ru" || locale === "en"; },
     },
@@ -51,8 +54,24 @@ test("localization dictionaries are available before authorization", async (t) =
   t.after(() => app.close());
   const result = await app.inject({ url: "/web/localizations/en/web" });
   assert.equal(result.statusCode, 200);
-  assert.equal(result.json().copy.message, "localized");
+  assert.deepEqual(result.json().copy, { message: "localized" });
   assert.equal(result.headers["cache-control"], "public, max-age=60");
+});
+
+test("public Web and Commerce copy stays exact while Telegram keeps fallback", async (t) => {
+  const { app } = createApp();
+  t.after(() => app.close());
+  const missing = await app.inject({ url: "/web/localizations/en/commerce" });
+  assert.equal(missing.statusCode, 200);
+  assert.deepEqual(missing.json().copy, {});
+  const commerce = await app.inject({ url: "/web/localizations/ru/commerce" });
+  assert.equal(commerce.statusCode, 200);
+  assert.deepEqual(commerce.json().copy, { message: "localized" });
+  const telegram = await app.inject({ url: "/web/localizations/en/telegram" });
+  assert.equal(telegram.statusCode, 200);
+  assert.deepEqual(telegram.json().copy, {
+    locale: "en", namespace: "telegram", message: "fallback", inherited: true,
+  });
 });
 
 test("public localization rejects disabled locales and internal namespaces", async (t) => {

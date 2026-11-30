@@ -1,6 +1,6 @@
 import type { VideoDelivery } from '../../modules/media/videoRepository.js';
 import { config } from '../../config.js';
-import { getMediaLanguage, getMediaPaymentMethods, getMediaUxCopy } from '../../mediaLocalization.js';
+import { getMediaPaymentMethods, getMediaUxCopy } from '../../mediaLocalization.js';
 import { normalizePaymentSource } from '../../modules/commerce/paymentFlow.js';
 import { normalizeNonNegativeInteger, normalizePositiveInteger, normalizeString, parseJsonObject } from '../../mediaCommerce/utils.js';
 import { parseStrictJsonObject } from '../../mediaCommerceRepository/shared.js';
@@ -271,7 +271,7 @@ export function getFirstAvailablePaymentSource(items: MediaOfferItem[]): Payment
   );
   // Legacy selected_payment_source is a projection, not an eligibility filter.
   // All authorized options remain available to the Telegram renderer.
-  const order: PaymentSource[] = getMediaLanguage() === 'en' ? ['stars', 'sbp'] : getMediaPaymentMethods();
+  const order: PaymentSource[] = getMediaPaymentMethods();
   return order.find((source) => available.has(source))
     ?? (available.has("sbp") ? "sbp" : "stars");
 }

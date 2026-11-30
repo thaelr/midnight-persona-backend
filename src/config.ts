@@ -191,6 +191,11 @@ const rawEnvSchema = z.object({
   INTERNAL_API_KEY: z.string().min(1),
   INTERNAL_API_KEY_HEADER: z.string().min(1).default("x-internal-api-key"),
   WEB_ENABLED: z.string().default("false").pipe(z.enum(["true", "false"])).transform((value) => value === "true"),
+  WEB_PUBLIC_ORIGIN: z.string().trim().default('').refine(value => {
+    if (!value) return true;
+    try { const url = new URL(value); return url.protocol === 'https:' && url.origin === value; }
+    catch { return false; }
+  }, 'WEB_PUBLIC_ORIGIN requires an exact HTTPS origin'),
   WEB_ALLOWED_ORIGINS: z.string().default('').transform(value => value.split(',').map(origin => origin.trim()).filter(Boolean))
     .refine(origins => origins.every(origin => {
       try { const url = new URL(origin); return url.origin === origin && !url.username && !url.password
@@ -263,7 +268,8 @@ const rawEnvSchema = z.object({
     .default("[]")
     .transform((raw) => parseJsonEnv(raw, z.array(telegramUserIdSchema))),
   DAILY_FREE_LIMITS_JSON: z.string().optional().transform(raw => raw === undefined ? undefined :
-    parseJsonEnv(raw,z.object({messages:positiveIntegerSchema,photos:positiveIntegerSchema}).strict())),
+    parseJsonEnv(raw,z.object({messages:positiveIntegerSchema,registered_messages:positiveIntegerSchema.optional(),photos:positiveIntegerSchema})
+      .strict().refine(limits => (limits.registered_messages ?? limits.messages) >= limits.messages, 'registered_messages must be at least messages'))),
   BUSINESS_TIME_ZONE: z.literal("Europe/Moscow").default("Europe/Moscow"),
   SCENE_ACCESS_DAYS: z.coerce.number().int().positive().safe().default(7),
 

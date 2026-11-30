@@ -18,7 +18,7 @@ export function registerWebFeatures(app: FastifyInstance, options: WebFeaturesOp
     scope.addHook('onRequest', async (request, reply) => {
       reply.header('Cache-Control', 'no-store'); reply.header('Vary', 'Authorization');
       const identity = await options.authenticator.verify(request.headers.authorization);
-      const userId = await options.repository.resolveIdentity(identity.auth_user_id);
+      const userId = await options.repository.resolveIdentity(identity.auth_user_id,identity.verified_telegram_id);
       if (!userId) throw new WebError(409, 'bootstrap_required');
       callers.set(request, { userId, identity });
     });

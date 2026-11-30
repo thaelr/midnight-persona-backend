@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { config, type TelegramUxCopy } from "./config.js";
+import { type TelegramUxCopy } from "./config.js";
 
 type MediaLocalizationContext = {
   language: string;
@@ -30,9 +30,7 @@ export function getMediaUxCopy(): TelegramUxCopy {
 }
 
 export function getMediaPaymentMethods(): Array<"stars" | "sbp"> {
-  // Server capabilities are independent of locale and Telegram presentation.
-  // The renderer may hide an allowed method; it cannot enable a disabled one.
-  return config.SBP_ENABLED ? ["sbp", "stars"] : ["stars"];
+  return ["stars"];
 }
 
 export function getMediaCommerceCopy(): Record<string, unknown> {

@@ -1,4 +1,4 @@
-import { admitMessage } from '../access/messageQuota.js';
+import { admitMessage, webMessageLimit, webMessageQuota } from '../access/messageQuota.js';
 import { resolveIdentity, bootstrap, getMe, updateMe, confirmAge, acceptTerms, consents } from '../accounts/webAccounts.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { sql } from '../../db.js';
@@ -34,7 +34,7 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
  readonly confirmAge;
  readonly acceptTerms;
  async listCharacters(userId: string): Promise<WebCharacter[]> {
-  const r=await rows(this.query,`SELECT u.language AS requested_language,ch.character_i,ch.name,COALESCE(NULLIF(ch.description_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(ch.description_translations_json->>'ru',''),ch.description) AS description,COALESCE(NULLIF(roleplay.exposition_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(roleplay.exposition_translations_json->>'ru','')) AS scene_start_exposition_text,COALESCE(NULLIF(roleplay.greeting_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(roleplay.greeting_translations_json->>'ru','')) AS scene_start_greeting_text,COALESCE(NULLIF(fast.exposition_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(fast.exposition_translations_json->>'ru','')) AS fast_mode_scene_start_exposition_text,COALESCE(NULLIF(fast.greeting_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(fast.greeting_translations_json->>'ru','')) AS fast_mode_scene_start_greeting_text,COALESCE(NULLIF(ch.gallery_photo_urls_json->>COALESCE(u.language,'ru'),''),NULLIF(ch.gallery_photo_urls_json->>'en',''),(SELECT NULLIF(entry.value,'') FROM jsonb_each_text(ch.gallery_photo_urls_json) entry WHERE NULLIF(entry.value,'') IS NOT NULL ORDER BY entry.key LIMIT 1),NULLIF(ch.gallery_photo_url,'')) AS gallery_photo_url,COALESCE(NULLIF(ch.menu_photo_urls_json->>COALESCE(u.language,'ru'),''),NULLIF(ch.menu_photo_urls_json->>'en',''),(SELECT NULLIF(entry.value,'') FROM jsonb_each_text(ch.menu_photo_urls_json) entry WHERE NULLIF(entry.value,'') IS NOT NULL ORDER BY entry.key LIMIT 1),NULLIF(ch.menu_photo_url,'')) AS menu_photo_url,c.chat_code FROM public.characters ch CROSS JOIN public.users u LEFT JOIN public.character_scene_starts roleplay ON roleplay.character_i=ch.character_i AND roleplay.entry_type='roleplay' AND roleplay.preset_order=0 LEFT JOIN public.character_scene_starts fast ON fast.character_i=ch.character_i AND fast.entry_type='fast' AND fast.preset_order=0 LEFT JOIN public.chat_state c ON c.user_id=u.user_id AND c.character_i=ch.character_i AND c.is_active WHERE u.user_id=$1 ORDER BY ch.character_i`,[userId]);
+  const r=await rows(this.query,`SELECT u.language AS requested_language,ch.character_i,COALESCE(NULLIF(ch.name_translations_json->>COALESCE(u.language,'ru'),''),ch.name) AS name,ch.age,COALESCE(NULLIF(ch.story_title_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(ch.story_title_translations_json->>'ru','')) AS story_title,COALESCE(NULLIF(ch.description_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(ch.description_translations_json->>'ru',''),ch.description) AS description,COALESCE(NULLIF(roleplay.exposition_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(roleplay.exposition_translations_json->>'ru','')) AS scene_start_exposition_text,COALESCE(NULLIF(roleplay.greeting_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(roleplay.greeting_translations_json->>'ru','')) AS scene_start_greeting_text,COALESCE(NULLIF(fast.exposition_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(fast.exposition_translations_json->>'ru','')) AS fast_mode_scene_start_exposition_text,COALESCE(NULLIF(fast.greeting_translations_json->>COALESCE(u.language,'ru'),''),NULLIF(fast.greeting_translations_json->>'ru','')) AS fast_mode_scene_start_greeting_text,COALESCE(NULLIF(ch.gallery_photo_urls_json->>COALESCE(u.language,'ru'),''),NULLIF(ch.gallery_photo_urls_json->>'en',''),(SELECT NULLIF(entry.value,'') FROM jsonb_each_text(ch.gallery_photo_urls_json) entry WHERE NULLIF(entry.value,'') IS NOT NULL ORDER BY entry.key LIMIT 1),NULLIF(ch.gallery_photo_url,'')) AS gallery_photo_url,COALESCE(NULLIF(ch.menu_photo_urls_json->>COALESCE(u.language,'ru'),''),NULLIF(ch.menu_photo_urls_json->>'en',''),(SELECT NULLIF(entry.value,'') FROM jsonb_each_text(ch.menu_photo_urls_json) entry WHERE NULLIF(entry.value,'') IS NOT NULL ORDER BY entry.key LIMIT 1),NULLIF(ch.menu_photo_url,'')) AS menu_photo_url,c.chat_code FROM public.characters ch CROSS JOIN public.users u LEFT JOIN public.character_scene_starts roleplay ON roleplay.character_i=ch.character_i AND roleplay.entry_type='roleplay' AND roleplay.preset_order=0 LEFT JOIN public.character_scene_starts fast ON fast.character_i=ch.character_i AND fast.entry_type='fast' AND fast.preset_order=0 LEFT JOIN public.chat_state c ON c.user_id=u.user_id AND c.character_i=ch.character_i AND c.is_active WHERE u.user_id=$1 ORDER BY ch.character_i`,[userId]);
   return r.map(({requested_language,...x})=>{
    const configured=config.WEB_CHARACTER_GALLERY_JSON[String(x.character_i)]??{};
    const gallery=configured[requested_language]??configured.ru??configured.en??[];
@@ -61,9 +61,11 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
  
  async createChat(userId:string,characterId:number,mode:SceneMode,clientId:string) {
   return this.query.begin(async tx=>{
+   // Chat inserts update the same account's active characters through a trigger.
+   // Serialize creates before consents takes a shared lock on that account row.
+   await rows(tx,`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,['chat:'+userId]);
    await consents(tx,userId);
    const valid=await rows(tx,`SELECT 1 FROM public.characters WHERE character_i=$1`,[characterId]);if(!valid.length)throw new WebError(404,'character_not_found');
-   await rows(tx,`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,['chat:'+userId+':'+characterId]);
    let c=(await rows(tx,chatSelect+` WHERE c.user_id=$1 AND c.character_i=$2 AND c.is_active FOR UPDATE OF c`,[userId,characterId]))[0];
    if(c){const start=(await rows(tx,`SELECT * FROM app_private.web_operations WHERE chat_id=$1 AND action='scene_start' ORDER BY created_at LIMIT 1`,[c.chat_id]))[0];return {chat:publicChat(c),operation:start?operation(start,c.chat_code):null};}
    const inserted=(await rows(tx,`INSERT INTO public.chat_state(source,user_id,character_i,selected_character_i) VALUES('web',$1,$2,$2) ON CONFLICT(user_id,character_i) WHERE user_id IS NOT NULL AND character_i IS NOT NULL AND is_active DO NOTHING RETURNING chat_code`,[userId,characterId]))[0];
@@ -80,7 +82,7 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    return {chat:publicChat(c),operation:op};
   });
  }
- private async insertOperation(db:DB,userId:string,c:Row,action:WebAction,clientId:string,mode:SceneMode,text?:string):Promise<WebOperation>{
+ private async insertOperation(db:DB,userId:string,c:Row,action:WebAction,clientId:string,mode:SceneMode,text?:string,identity?:WebIdentity):Promise<WebOperation>{
   const data={client_message_id:clientId,...(text===undefined?{}:{user_message:text})};
   const fingerprint=createHash('sha256').update(JSON.stringify({action,...(['scene_start','reset'].includes(action) ? {mode} : {}),data})).digest('hex');
   const existing=(await rows(db,`SELECT * FROM app_private.web_operations WHERE chat_id=$1 AND client_message_id=$2`,[c.chat_id,clientId]))[0];
@@ -94,20 +96,22 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
   }
   const eventId=randomUUID();
   if(action==='message'){
-   const admitted=await admitMessage(db,userId,Number(c.chat_id),'web',eventId,config.BUSINESS_TIME_ZONE,config.DAILY_FREE_LIMITS_JSON.messages);
-   if(!admitted.allowed)throw new WebError(429,'turn_limit');
+   const limits = config.DAILY_FREE_LIMITS_JSON;
+   const admitted=await admitMessage(db,userId,Number(c.chat_id),'web',eventId,config.BUSINESS_TIME_ZONE,webMessageLimit(identity,limits));
+   if(!admitted.allowed)throw new WebError(429,'turn_limit',webMessageQuota(identity,admitted.turnsToday,limits));
   }
   const envelope:WebDeliveryEvent={event_id:eventId,user_id:userId,chat_id:Number(c.chat_id),character_i:Number(c.character_i),scene_mode:mode,source:'web',action,data,...(['scene_start','reset'].includes(action)?{daily_photo_limit:config.DAILY_FREE_LIMITS_JSON.photos}:{})};
   const r=(await rows(db,`INSERT INTO app_private.web_operations(event_id,user_id,chat_id,client_message_id,action,fingerprint,envelope) VALUES($1,$2,$3,$4,$5,$6,$7::text::jsonb) RETURNING *`,[eventId,userId,c.chat_id,clientId,action,fingerprint,JSON.stringify(envelope)]))[0]!;
   await rows(db,`INSERT INTO app_private.web_activity(chat_id,last_web_at) VALUES($1,now()) ON CONFLICT(chat_id) DO UPDATE SET last_web_at=EXCLUDED.last_web_at`,[c.chat_id]);
   return operation(r,c.chat_code);
  }
- async enqueue(userId:string,code:string,action:'message'|'reset',clientId:string,text?:string,requestedMode?:SceneMode){
+ async enqueue(userId:string,code:string,action:'message'|'reset',clientId:string,text?:string,requestedMode?:SceneMode,identity?:WebIdentity){
   return this.query.begin(async tx=>{const c=await this.owned(tx,userId,code,true);await consents(tx,userId);
+   if (identity && await resolveIdentity(tx,identity.auth_user_id,identity.verified_telegram_id) !== userId) throw new WebError(409,'bootstrap_required');
    let mode:SceneMode=action==='reset'&&requestedMode?requestedMode:c.scene_mode;
    if(action==='reset'&&!requestedMode){const previous=(await rows(tx,`SELECT envelope->>'scene_mode' AS mode FROM app_private.web_operations WHERE chat_id=$1 AND client_message_id=$2 AND action='reset'`,[c.chat_id,clientId]))[0];if(previous?.mode)mode=previous.mode;}
    if(!mode){const start=(await rows(tx,`SELECT envelope->>'scene_mode' AS mode FROM app_private.web_operations WHERE chat_id=$1 AND action='scene_start' ORDER BY created_at LIMIT 1`,[c.chat_id]))[0];mode=start?.mode??'roleplay';}
-   return this.insertOperation(tx,userId,c,action,clientId,mode,text);
+   return this.insertOperation(tx,userId,c,action,clientId,mode,text,identity);
   });
  }
  async history(userId:string,code:string,before?:string,limit=50):Promise<{messages:WebMessage[];next_before:string|null;event_cursor:string;quick_replies:WebQuickReplies|null}>{

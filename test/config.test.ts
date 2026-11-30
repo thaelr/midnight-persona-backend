@@ -38,6 +38,7 @@ const envKeys = [
   "DAILY_FREE_LIMITS_JSON",
   "TURN_LIMIT",
   "BUSINESS_TIME_ZONE",
+  "WEB_PUBLIC_ORIGIN",
   "INTERNAL_API_KEY",
   "PUBLIC_OFFER_URL",
   "TG_BOT_TOKEN",
@@ -95,6 +96,11 @@ test('combined daily limits take precedence over legacy TURN_LIMIT and require M
   assert.deepEqual(legacy.DAILY_FREE_LIMITS_JSON,{messages:11,photos:3});
   const modern=await importConfigWith({TURN_LIMIT:'ignored',DAILY_FREE_LIMITS_JSON:'{"messages":9,"photos":1}'});
   assert.deepEqual(modern.DAILY_FREE_LIMITS_JSON,{messages:9,photos:1});
+  const expanded=await importConfigWith({DAILY_FREE_LIMITS_JSON:'{"messages":10,"registered_messages":20,"photos":3}'});
+  assert.equal(expanded.DAILY_FREE_LIMITS_JSON.registered_messages,20);
+  for (const registered_messages of [0,9,10.5]) {
+    await assert.rejects(importConfigWith({DAILY_FREE_LIMITS_JSON:JSON.stringify({messages:10,registered_messages,photos:3})}));
+  }
   for(const raw of ['{"messages":0,"photos":1}','{"messages":2,"photos":1.5}','{"photos":2}'])
     await assert.rejects(importConfigWith({DAILY_FREE_LIMITS_JSON:raw}));
   await assert.rejects(importConfigWith({BUSINESS_TIME_ZONE:'UTC'}));
@@ -121,6 +127,13 @@ test("Telegram API base defaults to the Cloudflare proxy and rejects public HTTP
     importConfigWith({ TELEGRAM_API_BASE_URL: "http://telegram.example.com" }),
     /TELEGRAM_API_BASE_URL requires HTTPS/u,
   );
+});
+
+test('Telegram handoff accepts only an explicitly configured HTTPS origin',async()=>{
+  assert.equal((await importConfigWith({WEB_PUBLIC_ORIGIN:'https://web.example'})).WEB_PUBLIC_ORIGIN,'https://web.example');
+  for (const value of ['http://web.example','https://member@web.example','https://web.example/path','https://web.example?override=x','https://web.example/#chat']) {
+    await assert.rejects(importConfigWith({WEB_PUBLIC_ORIGIN:value}));
+  }
 });
 
 test("money JSON config rejects unknown fields and numeric strings", async () => {

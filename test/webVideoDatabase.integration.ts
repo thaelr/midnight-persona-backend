@@ -144,7 +144,8 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const {createWebDeliveryTransport,WebDeliveryWorker}=await import('../src/web/delivery.js');
   if(native)assert.ok(['localhost','127.0.0.1'].includes(new URL(native).hostname),'Local native Web Ingress required');
   const transport=native?createWebDeliveryTransport({url:native,secret:'local-web-fixture-secret',allowLoopbackHttp:true,timeoutMs:15_000}):null;
-  const worker=transport?new WebDeliveryWorker({store:accounts,transport}):null;
+  // The test drives one polling tick explicitly, after the database's microsecond insertion timestamp.
+  const worker=transport?new WebDeliveryWorker({store:accounts,transport,now:()=>new Date(Date.now()+1000)}):null;
   for(const source of ['fast','roleplay'])for(const gift of [true,false]){
    const o=await owner();
    await db`UPDATE public.chat_scene_sessions SET scene_mode=${source} WHERE chat_id=${o.chatId} AND scene_session_id=${o.scene}`;

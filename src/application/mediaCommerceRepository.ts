@@ -4,6 +4,7 @@ import { recordAbTestDelivered } from '../modules/experiments/deliveredEvent.js'
 import { loadAbTestAssignment, storeAbTestAssignment } from '../modules/experiments/experimentRepository.js';
 import { activateSubscription, activateSceneAccess, loadSceneAccessStatus, loadFreeCredits, redeemFreeFastSceneSkip, redeemFreeSceneUnlock, redeemFreePhotoUnlock } from '../modules/access/accessRepository.js';
 import { sql } from '../db.js';
+import { config } from '../config.js';
 import type { AbTestAssignment } from '../modules/experiments/abTesting.js';
 import type { InteractionTokenRow, LoadedCallbackToken, LoadedInvoiceToken, MediaContext, MediaFinalizeResult, FreeActionRedeemResult, FreeCredits, MediaOfferStats, PaidInvoiceToken, StoredInvoiceToken } from '../mediaCommerceTypes.js';
 import { MediaCatalogRepository } from '../modules/media/catalogRepository.js';
@@ -39,6 +40,19 @@ export class MediaCommerceRepository {
 
   async loadOfferStats(input: LoadOfferStatsInput): Promise<MediaOfferStats> {
     return this.catalogRepository.loadOfferStats(input);
+  }
+
+  async getTelegramWebContinuationUrl(chatId: number, userId: string | null): Promise<string | null> {
+    if (!userId || !config.WEB_PUBLIC_ORIGIN) return null;
+    const [chat] = await this.query<{chat_code:string}[]>`
+      SELECT chat_code FROM public.chat_state
+      WHERE chat_id=${chatId} AND user_id=${userId} AND character_i IS NOT NULL AND is_active
+    `;
+    if (!chat || !/^c[a-z0-9]{7}$/.test(chat.chat_code)) return null;
+    const url = new URL(config.WEB_PUBLIC_ORIGIN);
+    url.searchParams.set('entry','telegram');
+    url.searchParams.set('chat',chat.chat_code);
+    return url.href;
   }
 
   async upsertCallbackTokens(tokenRows: InteractionTokenRow[]): Promise<number> {

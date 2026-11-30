@@ -43,7 +43,7 @@ const withLocalization=<T>(execute:()=>T)=>runWithMediaLocalization({
 async function click(service:InstanceType<typeof MediaCommerceDecisionService>,token:string,panel=77) {
   return service.evaluate({event_type:'callback_query.received',chat_id:1,telegram_chat_id:900,inbound_message_id:panel,callback_data:token});
 }
-function setup(overrides:Partial<VideoContext>={}, paidSceneUnlockToken: string | null = null,language:'ru'|'en'='ru',
+function setup(overrides:Partial<VideoContext>={}, paidSceneUnlockToken: string | null = null,language:'ru'|'en'|'ar'='ru',
   giftCredits:{videoUnlocks?:number;videoPasses?:number}={}) {
   let currentLanguage=language;
   const tokens=new Map<string,InteractionTokenRow>();
@@ -401,11 +401,11 @@ test('stale photo callback cannot mint a payment for the previous photo',async()
   const result=await service.evaluate({event_type:'callback_query.received',chat_id:1,callback_data:prepared.video!.animate_callback_data!});
   assert.equal(result.reason,'commerce_screen_stale');assert.equal(invoices.length,0);
 });
-test('upgrade payment sources are independent when only RUB remains positive',()=>{
+test('Telegram upgrade with no positive Stars price has no payable invoice',()=>{
   const enabled=config.SBP_ENABLED;config.SBP_ENABLED=true;
   try {return withLocalization(()=>{const rows=buildSubscriptionPaymentInputs({chat_id:1,idempotency_key:'rub-only',subscription_offer_reason:'subscription_command',turn_limit:20,
     turns_today:2,turn_limit_reset_text:'midnight',sort_order:1,plan:{...plan,amount_xtr:0,amount_rub:99,sku:'full',days:30,tier:'full',subscription_change:'upgrade',upgrade_base_sku:'base'}});
-    assert.equal(rows.length,1);assert.equal(rows[0]!.payment_source,'sbp');assert.equal(rows[0]!.amount,99);
+    assert.deepEqual(rows,[]);assert.deepEqual(getPaymentPrices({amount_xtr:0,amount_rub:99}),[]);
     assert.deepEqual(getPaymentPrices({amount_xtr:0,amount_rub:0}),[],'zero-price providers are not fabricated');
   });} finally {config.SBP_ENABLED=enabled;}
 });
@@ -533,9 +533,9 @@ test('scene offer uses separate upgrade prices, original amount and server-selec
   assert.ok(visible.commerce_ui?.actions.scene);
   const response=await upgraded.service.evaluate({event_type:'callback_query.received',chat_id:1,callback_data:visible.video!.chat_offer_callback_data!});
   const passProduct=response.commerce_ui!.products.find(p=>p.feature_key==='video_pass')!;
-  assert.equal(passProduct.duration_days,7);assert.deepEqual([passProduct.amount,passProduct.currency],[114,'RUB']);
+  assert.equal(passProduct.duration_days,7);assert.deepEqual([passProduct.amount,passProduct.currency],[51,'XTR']);
   assert.deepEqual(passProduct.prices?.map(p=>[p.source,p.amount,p.original_amount,p.currency,p.discount_percent]),
-    [['sbp',114,227,'RUB',50],['stars',51,101,'XTR',50]]);
+    [['stars',51,101,'XTR',50]]);
   assert.equal(upgraded.invoices.length,0,'root prices do not create invoice attempts');
   upgraded.setLanguage('en');
   const selectedMarkup={inline_keyboard:[[{text:'Legacy URL',url:'https://legacy.example/checkout'}],
@@ -552,7 +552,8 @@ test('scene offer uses separate upgrade prices, original amount and server-selec
   }
   assert.deepEqual(selected.commerce_ui?.products[0]?.prices,passProduct.prices);
   assert.deepEqual([selected.commerce_ui?.products[0]?.amount,selected.commerce_ui?.products[0]?.currency],[51,'XTR']);
-  const option=selected.commerce_ui?.payment_options?.find(p=>p.source==='stars');
+  assert.deepEqual(selected.commerce_ui?.payment_options?.map(p=>p.source),['stars']);
+  const option=selected.commerce_ui?.payment_options?.[0];
   assert.deepEqual([option?.amount,option?.original_amount,option?.discount_percent],[51,101,50]);
   const invoice=(upgraded.invoices as Array<{token:string,payload_json:Record<string,unknown>}>).find(row=>row.token===option!.token)!.payload_json;
   assert.deepEqual([invoice.purchase_variant,invoice.original_amount,invoice.final_amount,invoice.currency,invoice.discount_percent,invoice.paid_scene_unlock_token,invoice.user_id,invoice.video_id,invoice.pass_only,invoice.promo_key],
@@ -563,7 +564,7 @@ test('scene offer uses separate upgrade prices, original amount and server-selec
   const concrete=await upgraded.service.evaluate({event_type:'callback_query.received',chat_id:1,callback_data:visible.video!.animate_callback_data!});
   await click(upgraded.service,concrete.commerce_ui!.products.find(p=>p.feature_key==='video_pass')!.callback_data!);
   const both=upgraded.invoices as Array<{token:string,payload_json:Record<string,unknown>}>;
-  assert.equal(both.filter(row=>row.payload_json.feature_key==='video_pass'&&row.payload_json.video_id===videoId).length,2);
+  assert.equal(both.filter(row=>row.payload_json.feature_key==='video_pass'&&row.payload_json.video_id===videoId).length,1);
   assert.equal(new Set(both.map(row=>row.token)).size,both.length);
   const products=await upgraded.service.webProductPlans(1);
   assert.deepEqual(products.filter(p=>p.feature_key==='video_pass').map(p=>[p.amount_rub,p.original_amount_rub,p.purchase_variant]),[[114,227,'scene_unlock_upgrade']]);
@@ -602,11 +603,11 @@ test('Web chat with Base can still buy a VideoPass; active subscriptions remove 
   assert.equal(full.some(p=>p.feature_key==='video_pass'||p.feature_key==='scene_unlock'),false);
 });
 
-test('photo checkout preserves the selected photo, quote and sibling intent for allowed RU and EN methods',async(t)=>{
+test('Telegram photo checkout preserves the selected photo and a single Stars quote in RU, EN and AR',async(t)=>{
   const oldSbp=config.SBP_ENABLED,oldUrl=config.GATEWAY_PUBLIC_URL;
   config.SBP_ENABLED=true;config.GATEWAY_PUBLIC_URL='https://merchant.invalid';
   t.after(()=>{config.SBP_ENABLED=oldSbp;config.GATEWAY_PUBLIC_URL=oldUrl;});
-  for(const language of ['ru','en'] as const){
+  for(const language of ['ru','en','ar'] as const){
     const {service,tokens,invoices}=setup({},null,language);
     const row=(token:string,action_kind:string,payload_json:Record<string,unknown>):InteractionTokenRow=>({
       token,action_kind,payload_json,kind:'button_callback',chat_id:1,scene_session_id:'scene',turn_no:2,status:'active',expires_at:null,
@@ -620,23 +621,23 @@ test('photo checkout preserves the selected photo, quote and sibling intent for 
     assert.equal(payment.commerce_ui?.step,'payment');
     assert.equal(payment.commerce_ui?.payment_origin_step,undefined);
     const options=payment.commerce_ui!.payment_options!;
-    assert.deepEqual(options.map(o=>o.source).sort(),['sbp','stars']);
+    assert.deepEqual(options.map(o=>o.source),['stars']);
+    assert.equal(invoices.length,1);
     assert.deepEqual(payment.commerce_ui!.products[0]!.prices?.slice().sort((a,b)=>a.source.localeCompare(b.source)).map(p=>[p.source,p.amount,p.currency]),
-      [['sbp',230,'RUB'],['stars',100,'XTR']]);
+      [['stars',100,'XTR']]);
     for(const opt of options){
       const snapshot=(invoices as Array<{token:string,payload_json:Record<string,unknown>}>).find(row=>row.token===opt.token)!.payload_json;
       assert.equal(snapshot.current_uuid,photoId);assert.equal(snapshot.target_message_id,77);assert.equal(snapshot.scene_session_id,'scene');
       assert.equal(snapshot.idempotency_key,'photo-unlock-click:'+photo.token);
-      if(opt.source==='sbp'){assert.equal(opt.amount,230);assert.match(opt.checkout_url,/^https:\/\/merchant\.invalid\/v1\/pay\/sbp\//);}
-      else assert.equal(opt.amount,100);
+      assert.equal(opt.amount,100);
     }
   }
 });
 
-test('root and payment prices exclude disabled SBP or absent RUB for either Telegram locale',async(t)=>{
+test('Telegram root and payment keep Stars with or without SBP configuration or RUB quotes',async(t)=>{
   const oldSbp=config.SBP_ENABLED,oldPlans=config.MEDIA_ACTION_PLANS_JSON;
   t.after(()=>{config.SBP_ENABLED=oldSbp;config.MEDIA_ACTION_PLANS_JSON=oldPlans;});
-  for(const unavailable of ['disabled','missing-rub'] as const){
+  for(const unavailable of ['enabled-with-rub','disabled','missing-rub'] as const){
     config.SBP_ENABLED=unavailable!=='disabled';
     config.MEDIA_ACTION_PLANS_JSON=oldPlans.map(plan=>({...plan,
       ...(unavailable==='missing-rub'?{amount_rub:null}:{}),
@@ -652,7 +653,7 @@ test('root and payment prices exclude disabled SBP or absent RUB for either Tele
         assert.equal(product.currency,'XTR');
       }
       const subscriptionSources=offer.commerce_ui!.products.find(product=>product.subscription_tier)?.prices?.map(p=>p.source);
-      assert.deepEqual(subscriptionSources,unavailable==='disabled'?['stars']:['sbp','stars']);
+      assert.deepEqual(subscriptionSources,['stars']);
       assert.equal(invoices.length,0);
       const product=offer.commerce_ui!.products.find(p=>p.feature_key==='video_pass')!;
       const payment=await click(service,product.callback_data!);

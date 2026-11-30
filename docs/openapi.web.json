@@ -3,7 +3,7 @@
   "info": {
     "title": "Midnight Persona Web API",
     "version": "3.1",
-    "description": "Supabase-authenticated Gateway and Web Commerce. Responses contain public account/chat data only. Browser sessions use standard Supabase Google OAuth/Anonymous Auth and refresh. Authenticated routes send Cache-Control: no-store. Protected n8n server delivery never includes bearer tokens. NOWPayments server callbacks use IPN signatures. Video commerce extends the same purchases and account subscriptions. Video URLs are short-lived and issued only through an owned delivery operation."
+    "description": "Supabase-authenticated Gateway and Web Commerce. Responses contain public account/chat data only. Browser sessions use standard Supabase Auth and refresh. Authenticated routes send Cache-Control: no-store. Protected n8n server delivery never includes bearer tokens. NOWPayments server callbacks use IPN signatures. Video commerce extends the same purchases and account subscriptions. Video URLs are short-lived and issued only through an owned delivery operation."
   },
   "servers": [
     {
@@ -14,7 +14,7 @@
     "/web/auth/bootstrap": {
       "post": {
         "operationId": "bootstrap",
-        "summary": "Resolve or create the account for a verified Supabase Google or anonymous identity",
+        "summary": "Resolve the account for the verified Supabase session",
         "security": [
           {
             "supabaseBearer": []
@@ -125,7 +125,7 @@
             }
           }
         },
-        "description": "Browser obtains and refreshes the session with standard Supabase Auth. No browser-supplied user_id or provider is accepted. No consents are granted by bootstrap."
+        "description": "Verified anonymous, confirmed email, Google and configured Telegram OIDC sessions are supported. A first Telegram login resolves its internal owner before creating an account. Conflicting existing accounts return 409. Bootstrap never accepts a caller-supplied user ID, provider or consent."
       }
     },
     "/web/me": {
@@ -1559,7 +1559,7 @@
             }
           },
           "429": {
-            "description": "Existing account or dialogue limit exceeded",
+            "description": "Daily message admission refused (turn_limit). Details describe this admission decision. Other rate limits can omit details.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4651,6 +4651,9 @@
               ],
               "additionalProperties": false
             }
+          },
+          "details": {
+            "$ref": "#/components/schemas/MessageQuota"
           }
         },
         "additionalProperties": false
@@ -4716,6 +4719,24 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "registered": {
+            "type": "boolean"
+          },
+          "auth_methods": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "email",
+                "google",
+                "telegram"
+              ]
+            }
+          },
+          "message_quota": {
+            "$ref": "#/components/schemas/MessageQuota"
           }
         },
         "required": [
@@ -4741,6 +4762,18 @@
           },
           "name": {
             "type": "string"
+          },
+          "age": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "story_title": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "description": {
             "type": "string"
@@ -4814,6 +4847,8 @@
         "required": [
           "character_i",
           "name",
+          "age",
+          "story_title",
           "description",
           "image_url",
           "modes",
@@ -5829,7 +5864,11 @@
           },
           "subscription_action": {
             "type": "string",
-            "enum": ["new", "upgrade", "renew"],
+            "enum": [
+              "new",
+              "upgrade",
+              "renew"
+            ],
             "description": "Action offered for this subscription. Renewal is shown in the profile."
           },
           "show_in_panel": {
@@ -6881,6 +6920,33 @@
           "actions",
           "position",
           "count"
+        ],
+        "additionalProperties": false
+      },
+      "MessageQuota": {
+        "type": "object",
+        "properties": {
+          "used": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "registered_limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "registration_available": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "used",
+          "limit",
+          "registered_limit",
+          "registration_available"
         ],
         "additionalProperties": false
       }

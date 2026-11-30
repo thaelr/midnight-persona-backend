@@ -151,6 +151,7 @@ async function withMaintenanceConfig<T>(
 }
 
 type MockRepository = {
+  getTelegramWebContinuationUrl?: (chatId:number,userId:string|null)=>Promise<string|null>;
   authorizeDailyPhoto: () => Promise<{mode:'free',dispatchBy:string}>;
   loadAccountLanguage?: (
     chatId: number | null,
@@ -1914,7 +1915,7 @@ test("feature_offer returns free fast scene skip callback when credit is availab
   assert.equal(calls.createSbpPayment, 0);
 });
 
-test("feature_offer returns Stars and lazy SBP options without creating a transaction", async () => {
+test("feature_offer creates only Stars even when Web SBP is enabled", async () => {
   const previousEnabled = config.SBP_ENABLED;
   const previousActionPlans = config.MEDIA_ACTION_PLANS_JSON;
 
@@ -1946,19 +1947,10 @@ test("feature_offer returns Stars and lazy SBP options without creating a transa
     );
 
     assert.equal(result.operation, "feature_offer_required");
-    assert.equal(result.payment_options?.length, 2);
+    assert.equal(result.payment_options?.length, 1);
     assert.equal(findPaymentOption(result.payment_options, "stars")?.checkout_url, "https://t.me/generated-invoice-1");
-    const sbpOption = findPaymentOption(result.payment_options, "sbp");
-    assert.match(sbpOption?.token ?? "", /^pay_[0-9a-f]{32}:sbp$/u);
-    assert.ok(Buffer.byteLength(sbpOption?.token ?? "", "utf8") < 64);
-    assert.equal(
-      sbpOption?.checkout_url,
-      `https://gateway.example/v1/pay/sbp/${encodeURIComponent(sbpOption?.token ?? "")}`,
-    );
-    assert.equal(findPaymentOption(result.payment_options, "sbp")?.amount, 80);
-    assert.equal(findPaymentOption(result.payment_options, "sbp")?.currency, "RUB");
+    assert.equal(findPaymentOption(result.payment_options, "sbp"), null);
     assert.equal(findPaymentOption(result.payment_options, "stars")?.button_text, "star 50");
-    assert.equal(findPaymentOption(result.payment_options, "sbp")?.button_text, "sbp 80");
     assert.equal(result.token_rows?.[0]?.action_kind, "reveal_feature_payment_options");
     assert.equal(result.token_rows?.[0]?.expires_at, null);
     assert.deepEqual(
@@ -1974,7 +1966,7 @@ test("feature_offer returns Stars and lazy SBP options without creating a transa
   }
 });
 
-test("transient Stars failure keeps usable SBP option and can recover on next render", async () => {
+test("transient Stars failure does not fall back to SBP and a new render may recover", async () => {
   const previousEnabled = config.SBP_ENABLED;
   const previousActionPlans = config.MEDIA_ACTION_PLANS_JSON;
   const originalWarn = console.warn;
@@ -2011,16 +2003,7 @@ test("transient Stars failure keeps usable SBP option and can recover on next re
       },
     });
 
-    const first = await service.evaluate(buildRequest({
-      interaction_mode: "feature_offer",
-      feature_key: "fast_scene_skip",
-    }));
-
-    assert.equal(first.operation, "feature_offer_required");
-    assert.deepEqual(first.payment_options?.map((option) => option.source), ["sbp"]);
-    assert.equal((first.token_rows?.[0]?.payload_json.invoice_tokens as string[])?.length, 2);
-    assert.equal(warnings.length, 1);
-
+    await assert.rejects(service.evaluate(buildRequest({interaction_mode:"feature_offer",feature_key:"fast_scene_skip"})));
     const second = await service.evaluate(buildRequest({
       interaction_mode: "feature_offer",
       feature_key: "fast_scene_skip",
@@ -2028,7 +2011,7 @@ test("transient Stars failure keeps usable SBP option and can recover on next re
 
     assert.equal(second.operation, "feature_offer_required");
     assert.ok(findPaymentOption(second.payment_options, "stars"));
-    assert.ok(findPaymentOption(second.payment_options, "sbp"));
+    assert.equal(findPaymentOption(second.payment_options, "sbp"),null);
     assert.equal(findPaymentOption(second.payment_options, "stars")?.checkout_url, "https://t.me/recovered-invoice");
   } finally {
     console.warn = originalWarn;
@@ -2170,8 +2153,8 @@ test("feature_offer does not inspect or reuse provider checkout while rendering"
     );
 
     assert.equal(result.operation, "feature_offer_required");
-    assert.match(findPaymentOption(result.payment_options, "sbp")?.checkout_url ?? "", /\/v1\/pay\/sbp\//u);
-    assert.equal(findPaymentOption(result.payment_options, "sbp")?.external_payment_id, null);
+    assert.equal(findPaymentOption(result.payment_options, "sbp"),null);
+    assert.equal(findPaymentOption(result.payment_options, "sbp"), null);
     assert.equal(calls.claimSbpCheckoutCreation, 0);
     assert.equal(calls.loadStoredInvoiceTokens, 0);
     assert.equal(calls.createSbpPayment, 0);
@@ -2272,15 +2255,15 @@ test("concurrent feature offer renders do not create SBP transactions", async ()
     assert.equal(first.operation, "feature_offer_required");
     assert.equal(second.operation, "feature_offer_required");
     assert.equal(calls.createSbpPayment, 0);
-    assert.equal(findPaymentOption(first.payment_options, "sbp")?.external_payment_id, null);
-    assert.equal(findPaymentOption(second.payment_options, "sbp")?.external_payment_id, null);
+    assert.equal(findPaymentOption(first.payment_options, "sbp"), null);
+    assert.equal(findPaymentOption(second.payment_options, "sbp"), null);
   } finally {
     config.SBP_ENABLED = previousEnabled;
     config.MEDIA_ACTION_PLANS_JSON = previousActionPlans;
   }
 });
 
-test("feature_offer reveal preparation leaves SBP transaction creation to GET", async () => {
+test("feature_offer reveal preparation never exposes an SBP transaction", async () => {
   const previousEnabled = config.SBP_ENABLED;
   const previousActionPlans = config.MEDIA_ACTION_PLANS_JSON;
 
@@ -2398,8 +2381,8 @@ test("feature_offer reveal preparation leaves SBP transaction creation to GET", 
     assert.equal(first.operation, "feature_offer_required");
     assert.equal(second.operation, "feature_offer_required");
     assert.equal(calls.createSbpPayment, 0);
-    assert.equal(findPaymentOption(first.payment_options, "sbp")?.external_payment_id, null);
-    assert.equal(findPaymentOption(second.payment_options, "sbp")?.external_payment_id, null);
+    assert.equal(findPaymentOption(first.payment_options, "sbp"), null);
+    assert.equal(findPaymentOption(second.payment_options, "sbp"), null);
   } finally {
     config.SBP_ENABLED = previousEnabled;
     config.MEDIA_ACTION_PLANS_JSON = previousActionPlans;
@@ -2518,7 +2501,7 @@ test("feature_offer render never reaches an ambiguous SBP provider failure", asy
       if (second.status === "fulfilled") {
         assert.equal(second.value.operation, "feature_offer_required");
         assert.equal(
-          findPaymentOption(second.value.payment_options, "sbp")?.external_payment_id,
+          findPaymentOption(second.value.payment_options, "sbp"),
           null,
         );
       }
@@ -2688,7 +2671,7 @@ test("asynchronous commerce resolves UX copy from the saved account language", a
   assert.equal((result.ux_copy as typeof englishCopy).payment_errors.stale, "English stale callback");
 });
 
-test("EN presentation policy does not remove allowed SBP tokens and invoice text stays localized", async () => {
+test("EN Telegram invoices stay localized with only Stars available", async () => {
   const previousEnabled = config.SBP_ENABLED;
   const previousActionPlans = config.MEDIA_ACTION_PLANS_JSON;
   config.SBP_ENABLED = true;
@@ -2731,9 +2714,9 @@ test("EN presentation policy does not remove allowed SBP tokens and invoice text
       interaction_mode: "feature_offer",
       feature_key: "fast_scene_skip",
     }));
-    assert.deepEqual(result.payment_options?.map((option) => option.source), ["sbp", "stars"]);
+    assert.deepEqual(result.payment_options?.map((option) => option.source), ["stars"]);
     assert.deepEqual(result.payment_options?.map((option) => [option.source, option.amount, option.currency]),
-      [["sbp", 80, "RUB"], ["stars", 50, "XTR"]]);
+      [["stars", 50, "XTR"]]);
     assert.equal(calls.createSbpPayment, 0);
     const invoiceInput = calls.createStarsInvoiceInputs[0] as Record<string, unknown>;
     assert.deepEqual({ ...invoiceInput, payload: undefined }, {
@@ -2862,9 +2845,9 @@ test("feature payment reveal callback returns payment options without creating c
   assert.deepEqual(result.current_reply_markup, {
     inline_keyboard: [[{ text: "text", callback_data: "btn_reveal" }]],
   });
-  assert.equal(result.payment_options?.length, 2);
+  assert.equal(result.payment_options?.length, 1);
   assert.equal(findPaymentOption(result.payment_options, "stars")?.checkout_url, "https://t.me/invoice");
-  assert.match(findPaymentOption(result.payment_options, "sbp")?.checkout_url ?? "", /\/v1\/pay\/sbp\/sbp-token$/u);
+  assert.equal(findPaymentOption(result.payment_options, "sbp"),null);
   assert.equal(calls.loadMediaContext, 0);
   assert.equal(calls.createStarsInvoice, 0);
   assert.equal(calls.createSbpPayment, 0);
@@ -5940,6 +5923,52 @@ test("subscription_offer uses localized command and daily-limit copy when AB cop
   assert.equal(daily.text, "EN localized daily offer");
 });
 
+test('daily messages issue only the canonical Web handoff, with copy matching the available scene action',async()=>{
+  const url='https://fixture.test/?entry=telegram&chat=c0000001';
+  const copy={...testTelegramUxCopy,commerce_ui:{...testTelegramUxCopy.commerce_ui,
+    continue_on_web:'Continue on the web',daily_messages_with_web_unlock:'Chat or web',
+    daily_messages_with_web:'Web only'}};
+  let continuation:string|null=url;
+  const issued=new Map<string,InteractionTokenRow>();
+  const {service}=createRepository({
+    async upsertCallbackTokens(rows){for(const row of rows)issued.set(row.token,row);return rows.length;},
+    async loadCallbackToken(token){
+      const row=token?issued.get(token):null;
+      return row?buildLoadedCallbackToken({requested_token:row.token,token:row.token,action_kind:row.action_kind,
+        scene_session_id:row.scene_session_id,payload_json:row.payload_json}):null;
+    },
+    async loadSceneAccessStatus(){return {chat_id:101,user_id:'utest001',scene_session_id:'scene-1',
+      active_scene_session_id:'scene-1',subscription_active:false,scene_access_active:false,scene_is_active:true};},
+    async getTelegramWebContinuationUrl(chatId,userId){
+      assert.ok(chatId>0);assert.equal(userId,'utest001');return continuation;
+    },
+  },{},{},{async getTelegramCopy(){return copy;}});
+  const request=buildRequest({interaction_mode:'subscription_offer',idempotency_key:'daily-link',
+    subscription_offer_reason:'daily_turn_limit'});
+  const daily=await service.evaluate(request);
+  assert.deepEqual(daily.commerce_ui?.web_continuation,{url,text:'Chat or web',button_text:'Continue on the web'});
+  assert.ok(daily.commerce_ui?.actions.scene);
+  const navigate=(token:string)=>service.evaluate(buildRequest({interaction_mode:null,event_type:'callback_query.received',
+    callback_data:token,callback_query_id:'daily-menu',inbound_message_id:555,telegram_chat_id:900,
+    raw_update:{callback_query:{from:{id:900},message:{message_id:555}}}}));
+  const child=await navigate(daily.commerce_ui.actions.scene);
+  assert.equal(child.commerce_ui?.step,'scene');assert.equal(child.commerce_ui?.web_continuation,undefined);
+  assert.ok(child.commerce_ui.actions.back);
+  const restored=await navigate(child.commerce_ui.actions.back);
+  assert.equal(restored.commerce_ui?.step,'root');assert.deepEqual(restored.commerce_ui?.web_continuation,daily.commerce_ui.web_continuation);
+  continuation=null;
+  assert.equal((await navigate(child.commerce_ui.actions.back)).commerce_ui?.web_continuation,undefined);
+  const fallback=await service.evaluate(request);
+  assert.equal(fallback.commerce_ui?.web_continuation,undefined);
+  assert.equal(fallback.text,daily.text);
+  assert.ok(fallback.commerce_ui?.actions.scene);
+  continuation=url;
+  const command=await service.evaluate({...request,subscription_offer_reason:'subscription_command'});
+  assert.equal(command.commerce_ui?.web_continuation,undefined);
+  const noUnlock=await service.evaluate({...request,scene_session_id:null});
+  assert.deepEqual(noUnlock.commerce_ui?.web_continuation,{url,text:'Web only',button_text:'Continue on the web'});
+});
+
 test("subscription_offer does not silently succeed when configured invoice attempts are missing", async () => {
   const { service, calls } = createRepository({
     async upsertInvoiceTokens() {
@@ -6500,7 +6529,7 @@ test("finalize_subscription_offer records ab_delivered event after Telegram send
   });
 });
 
-test("subscription_offer returns SBP default source and toggle callback tokens when SBP is available", async () => {
+test("subscription_offer returns only Stars and no currency toggle even with Web SBP enabled", async () => {
   const previousEnabled = config.SBP_ENABLED;
   const previousSubscriptionPlans = config.MEDIA_SUBSCRIPTION_PLANS_JSON;
 
@@ -6556,39 +6585,15 @@ test("subscription_offer returns SBP default source and toggle callback tokens w
     );
 
     assert.equal(result.operation, "subscription_offer_ready");
-    assert.equal(result.selected_payment_source, "sbp");
+    assert.equal(result.selected_payment_source, "stars");
     assert.deepEqual(
       result.subscription_offer_items?.map((item) => item.sku),
       ["payment_plan_7", "payment_plan_30"],
     );
-    assert.equal(firstOfferPaymentOption(result.subscription_offer_items?.[0], "sbp")?.button_text, "sbp 199");
     assert.equal(firstOfferPaymentOption(result.subscription_offer_items?.[0], "stars")?.button_text, "star 100");
-    const toggleRows = result.token_rows?.filter((row) =>
-      row.action_kind === "subscription_payment_source_toggle") ?? [];
-    assert.equal(toggleRows.length, 2);
-    assert.ok(result.payment_source_toggle_tokens?.stars);
-    assert.ok(result.payment_source_toggle_tokens?.sbp);
-    const sbpOption = firstOfferPaymentOption(result.subscription_offer_items?.[0], "sbp");
-    assert.match(sbpOption?.token ?? "", /^pay_[0-9a-f]{32}:sbp$/u);
-    assert.equal(
-      sbpOption?.checkout_url,
-      `https://gateway.example/v1/pay/sbp/${encodeURIComponent(String(sbpOption?.token))}`,
-    );
-    for (const row of toggleRows) {
-      assert.equal(row.expires_at, null);
-      assert.deepEqual(
-        new Set(row.payload_json.invoice_tokens as string[]),
-        new Set(result.subscription_invoice_tokens),
-      );
-      assert.equal(row.payload_json.payment_options, undefined);
-      assert.equal(row.payload_json.subscription_offer_items, undefined);
-      assert.equal(row.payload_json.token_rows, undefined);
-      assert.equal(row.payload_json.text, undefined);
-      assert.equal(row.payload_json.payment_ui, undefined);
-      assert.equal(row.payload_json.ab_test, undefined);
-    }
-    assert.equal(calls.createStarsInvoice, 2);
-    assert.equal(calls.createSbpPayment, 0);
+    for(const item of result.subscription_offer_items??[])assert.deepEqual(item.payment_options.map(o=>o.source),["stars"]);
+    assert.equal(result.token_rows?.some(r=>r.action_kind==="subscription_payment_source_toggle")??false,false);
+    assert.ok(!result.payment_source_toggle_tokens?.sbp);
   } finally {
     config.SBP_ENABLED = previousEnabled;
     config.MEDIA_SUBSCRIPTION_PLANS_JSON = previousSubscriptionPlans;
@@ -6634,10 +6639,10 @@ test("localized provider order cannot restrict the server subscription quote set
     }));
 
     assert.equal(result.operation, "subscription_offer_ready");
-    assert.equal(result.selected_payment_source, "sbp");
+    assert.equal(result.selected_payment_source, "stars");
     assert.deepEqual(
       result.subscription_offer_items?.[0]?.payment_options.map((option) => option.source),
-      ["sbp", "stars"],
+      ["stars"],
     );
   } finally {
     config.SBP_ENABLED = previousEnabled;
@@ -6645,99 +6650,30 @@ test("localized provider order cannot restrict the server subscription quote set
   }
 });
 
-test("SBP redirect creates one checkout and reuses it for the same subscription token", async () => {
-  let storedCheckout: {
-    checkout_url: string;
-    external_payment_id: string;
-    expires_at: string | null;
-  } | null = null;
-  const providerExpiresAt = "2030-01-01T00:00:00.000Z";
-  let persistedExpiresAt: string | null | undefined;
-  let claimHeld = false;
-  const token = "telegram:subscription:payment_plan_7:sbp";
-  const sbpRow = () => buildStoredInvoiceToken({
-    token,
-    action_kind: "subscription_payment",
-    sku: "payment_plan_7",
-    payment_source: "sbp",
-    amount: 199,
-    currency: "RUB",
-    checkout_url: storedCheckout?.checkout_url ?? null,
-    external_payment_id: storedCheckout?.external_payment_id ?? null,
-    amount_xtr: null,
-    telegram_invoice_payload: null,
-    expires_at: storedCheckout?.expires_at ?? new Date(Date.now() + 60_000).toISOString(),
-    payload_json: buildSbpSubscriptionPayload("telegram:offer-1", "payment_plan_7"),
-  });
-
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens(tokens) {
-      return tokens.includes(token) ? [sbpRow()] : [];
-    },
-    async claimSbpCheckoutCreation(requestedToken, chatId) {
-      return {
-        token: requestedToken,
-        chat_id: chatId,
-        checkout_url: storedCheckout?.checkout_url ?? null,
-        external_payment_id: storedCheckout?.external_payment_id ?? null,
-        claim_acquired: storedCheckout == null && !claimHeld
-          ? (claimHeld = true)
-          : false,
-      };
-    },
-    async storeInvoiceLinks(items) {
-      const [item] = Array.isArray(items) ? items as Array<{
-        checkout_url?: string | null;
-        external_payment_id?: string | null;
-        expires_at?: string | null;
-      }> : [];
-      if (item?.checkout_url && item.external_payment_id) {
-        storedCheckout = {
-          checkout_url: item.checkout_url,
-          external_payment_id: item.external_payment_id,
-          expires_at: item.expires_at ?? null,
-        };
-        persistedExpiresAt = item.expires_at ?? null;
-      }
-      return item ? 1 : 0;
-    },
-    async loadInvoiceToken() {
-      return buildLoadedInvoiceToken({
-        token,
-        requested_token: token,
-        action_kind: "subscription_payment",
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        checkout_url: storedCheckout?.checkout_url ?? null,
-        external_payment_id: storedCheckout?.external_payment_id ?? null,
-        expires_at: storedCheckout?.expires_at ?? null,
-      });
-    },
-  }, {}, {
-    async createPayment(input) {
-      calls.createSbpPayment += 1;
-      calls.createSbpPaymentInputs.push(input);
-      return {
-        external_payment_id: `sbp-payment-${calls.createSbpPayment}`,
-        checkout_url: `https://sbp.example/checkout/${calls.createSbpPayment}`,
-        provider_expires_at: providerExpiresAt,
-      };
-    },
-  });
-
-  const [firstUrl, secondUrl] = await Promise.all([
-    service.resolveSbpCheckout(token),
-    service.resolveSbpCheckout(token),
-  ]);
-  const repeatedUrl = await service.resolveSbpCheckout(token);
-
-  assert.equal(firstUrl, "https://sbp.example/checkout/1");
-  assert.equal(secondUrl, firstUrl);
-  assert.equal(repeatedUrl, firstUrl);
-  assert.equal(calls.createSbpPayment, 1);
-  assert.equal(persistedExpiresAt, providerExpiresAt);
+test("legacy Telegram SBP tokens never create, retry or replace an external order", async () => {
+  const token="legacy-bound",link="https://bank.example/original";
+  for(const [label,overrides,allowed] of [
+    ["bound",{external_payment_id:"old-charge",checkout_url:link},true],
+    ["unopened",{},false],
+    ["claimed",{failure_reason:"sbp_checkout_creating"},false],
+    ["uncertain",{failure_reason:"sbp_checkout_creation_uncertain"},false],
+    ["partial reference",{external_payment_id:"old-charge"},false],
+    ["unbound URL",{checkout_url:link},false],
+    ["expired",{external_payment_id:"old-charge",checkout_url:link,expires_at:"2020-01-01T00:00:00Z"},false],
+    ["canceled",{status:"canceled",failure_reason:"sbp_canceled"},false],
+    ["paid",{status:"paid",external_payment_id:"old-charge",checkout_url:link},false],
+    ["already fulfilled",{status:"fulfilled",external_payment_id:"old-charge",checkout_url:link},false],
+  ] as const){
+    const base=buildStoredInvoiceToken({token,action_kind:"subscription_payment",payment_source:"sbp",currency:"RUB",amount:199,
+      payload_json:buildSbpSubscriptionPayload("old-offer"),checkout_url:null,external_payment_id:null});
+    const row={...base,...overrides};
+    const {service,calls}=createRepository({async loadStoredInvoiceTokens(keys){return keys.includes(token)?[row]:[];},async upsertInvoiceTokens(){assert.fail("A legacy redirect must never create a payment attempt");}});
+    const tries=await Promise.allSettled([service.resolveSbpCheckout(token),service.resolveSbpCheckout(token)]);
+    for(const result of tries){assert.equal(result.status,allowed?"fulfilled":"rejected",label);if(result.status==="fulfilled")assert.equal(result.value,link);}
+    assert.equal(calls.claimSbpCheckoutCreation,0,label);assert.equal(calls.createSbpPayment,0,label);
+  }
 });
+
 
 test("maintenance blocks SBP redirect before checkout creation", async () => {
   await withMaintenanceConfig(true, [], async () => {
@@ -6865,14 +6801,8 @@ test("subscription refresh and language changes reuse stored quotes while runtim
   assert.equal(result.subscription_offer_items?.length, 1);
   assert.equal(result.subscription_offer_items?.[0]?.sku, "payment_plan_7");
   assert.equal(firstOfferPaymentOption(result.subscription_offer_items?.[0], "stars")?.checkout_url, "https://t.me/invoice");
-  assert.match(
-    firstOfferPaymentOption(result.subscription_offer_items?.[0], "sbp")?.checkout_url ?? "",
-    /\/v1\/pay\/sbp\/sbp-token$/u,
-  );
-  assert.deepEqual(result.payment_source_toggle_tokens, {
-    stars: "btn_toggle_stars",
-    sbp: "btn_toggle_sbp",
-  });
+  assert.equal(firstOfferPaymentOption(result.subscription_offer_items?.[0],"sbp"),null);
+  assert.equal(result.payment_source_toggle_tokens,null);
   assert.equal(calls.loadMediaContext, 0);
   assert.equal(calls.createStarsInvoice, 0);
   assert.equal(calls.createSbpPayment, 0);
@@ -8624,359 +8554,11 @@ test("SBP checkout rejects stale and malformed invoice lifecycle before provider
   }
 });
 
-test("SBP checkout fails when invoice becomes ineligible during atomic claim", async () => {
-  const token = "claim-race-sbp-token";
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        payload_json: buildSbpSubscriptionPayload(),
-      })];
-    },
-    async claimSbpCheckoutCreation() {
-      return {
-        token,
-        chat_id: 101,
-        checkout_url: null,
-        external_payment_id: null,
-        claim_acquired: false,
-        creation_state: "idle",
-        eligible: false,
-      };
-    },
-  });
 
-  await assert.rejects(() => service.resolveSbpCheckout(token));
-  assert.equal(calls.createSbpPayment, 0);
-});
 
-test("SBP checkout does not return a claimed checkout when claim reports ineligible", async () => {
-  const token = "claim-ineligible-with-checkout";
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        payload_json: buildSbpSubscriptionPayload(),
-      })];
-    },
-    async claimSbpCheckoutCreation() {
-      return {
-        token,
-        chat_id: 101,
-        checkout_url: "https://sbp.example/stale-checkout",
-        external_payment_id: "stale-payment",
-        claim_acquired: false,
-        creation_state: "created",
-        eligible: false,
-      };
-    },
-  });
 
-  await assert.rejects(
-    () => service.resolveSbpCheckout(token),
-    (error: unknown) => error instanceof Error
-      && "code" in error
-      && error.code === "sbp_invoice_status_invalid",
-  );
-  assert.equal(calls.createSbpPayment, 0);
-});
 
-test("ambiguous SBP provider outcome is durable and never retried automatically", async () => {
-  const token = "ambiguous-provider-sbp-token";
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        payload_json: buildSbpSubscriptionPayload(),
-      })];
-    },
-  }, {}, {
-    async createPayment() {
-      calls.createSbpPayment += 1;
-      throw new SbpPaymentError(
-        "provider timed out",
-        "request",
-        null,
-        "ambiguous",
-      );
-    },
-  });
 
-  const originalConsoleError = console.error;
-  console.error = () => {};
-  try {
-    await assert.rejects(() => service.resolveSbpCheckout(token));
-    await assert.rejects(
-      () => service.resolveSbpCheckout(token),
-      (error: unknown) => error instanceof Error && "code" in error
-        && error.code === "sbp_checkout_creation_uncertain",
-    );
-  } finally {
-    console.error = originalConsoleError;
-  }
-
-  assert.equal(calls.createSbpPayment, 1);
-  assert.equal(calls.markSbpCheckoutCreationUncertain, 1);
-  assert.equal(calls.releaseSbpCheckoutCreation, 0);
-});
-
-test("ambiguous SBP outcome fails with a typed internal error when uncertain state is not persisted", async () => {
-  const token = "ambiguous-state-write-missed";
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        payload_json: buildSbpSubscriptionPayload(),
-      })];
-    },
-    async markSbpCheckoutCreationUncertain() {
-      calls.markSbpCheckoutCreationUncertain += 1;
-      return 0;
-    },
-  }, {}, {
-    async createPayment() {
-      calls.createSbpPayment += 1;
-      throw new SbpPaymentError("provider timed out", "request", null, "ambiguous");
-    },
-  });
-
-  const originalConsoleError = console.error;
-  console.error = () => {};
-  try {
-    await assert.rejects(
-      () => service.resolveSbpCheckout(token),
-      (error: unknown) => error instanceof Error && "code" in error
-        && error.code === "sbp_checkout_uncertain_persistence_failed",
-    );
-  } finally {
-    console.error = originalConsoleError;
-  }
-  assert.equal(calls.createSbpPayment, 1);
-  assert.equal(calls.markSbpCheckoutCreationUncertain, 1);
-  assert.equal(calls.releaseSbpCheckoutCreation, 0);
-});
-
-test("uncertain SBP recovery does not return a checkout from non-payable reloaded row", async () => {
-  const token = "uncertain-recovery-canceled";
-  let persistedAttempt = false;
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        payload_json: buildSbpSubscriptionPayload(),
-      })];
-    },
-    async storeInvoiceLinks() {
-      calls.storeInvoiceLinks += 1;
-      persistedAttempt = true;
-      throw new Error("write outcome unknown");
-    },
-    async loadInvoiceToken() {
-      return buildLoadedInvoiceToken({
-        token,
-        requested_token: token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        checkout_url: persistedAttempt ? "https://sbp.example/checkout/1" : null,
-        external_payment_id: persistedAttempt ? "sbp-payment-1" : null,
-        status: persistedAttempt ? "canceled" : "invoice_sent",
-        action_kind: "subscription_payment",
-        payload_json: buildSbpSubscriptionPayload(),
-      });
-    },
-  }, {}, {
-    async createPayment() {
-      calls.createSbpPayment += 1;
-      return {
-        external_payment_id: "sbp-payment-1",
-        checkout_url: "https://sbp.example/checkout/1",
-        provider_expires_at: new Date(Date.now() + 60_000).toISOString(),
-      };
-    },
-  });
-
-  await assert.rejects(
-    () => service.resolveSbpCheckout(token),
-    (error: unknown) => error instanceof Error
-      && "code" in error
-      && error.code === "sbp_checkout_creation_uncertain",
-  );
-  await assert.rejects(
-    () => service.resolveSbpCheckout(token),
-    (error: unknown) => error instanceof Error
-      && "code" in error
-      && error.code === "sbp_checkout_creation_uncertain",
-  );
-  assert.equal(calls.createSbpPayment, 1);
-});
-
-test("definite SBP failure releases the creation claim", async () => {
-  const token = "definite-provider-failure";
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        payload_json: buildSbpSubscriptionPayload(),
-      })];
-    },
-  }, {}, {
-    async createPayment() {
-      calls.createSbpPayment += 1;
-      throw new SbpPaymentError("locally rejected", "request", null, "definite_failure");
-    },
-  });
-
-  const originalConsoleError = console.error;
-  console.error = () => {};
-  try {
-    await assert.rejects(() => service.resolveSbpCheckout(token));
-  } finally {
-    console.error = originalConsoleError;
-  }
-  assert.equal(calls.releaseSbpCheckoutCreation, 1);
-  assert.equal(calls.markSbpCheckoutCreationUncertain, 0);
-});
-
-for (const failure of ["zero rows", "db exception"] as const) {
-  test(`provider success followed by ${failure} remains fail-closed across concurrent retries`, async () => {
-    const token = `persistence-${failure.replace(" ", "-")}`;
-    const { service, calls } = createRepository({
-      async loadStoredInvoiceTokens() {
-        return [buildStoredInvoiceToken({
-          token,
-          payment_source: "sbp",
-          amount: 199,
-          currency: "RUB",
-          amount_xtr: null,
-          telegram_invoice_payload: null,
-          action_kind: "subscription_payment",
-          payload_json: buildSbpSubscriptionPayload(),
-        })];
-      },
-      async loadInvoiceToken() {
-        return buildLoadedInvoiceToken({
-          token,
-          requested_token: token,
-          payment_source: "sbp",
-          amount: 199,
-          currency: "RUB",
-          checkout_url: null,
-          external_payment_id: null,
-          action_kind: "subscription_payment",
-          payload_json: buildSbpSubscriptionPayload(),
-        });
-      },
-      async storeInvoiceLinks() {
-        calls.storeInvoiceLinks += 1;
-        if (failure === "db exception") throw new Error("database unavailable");
-        return 0;
-      },
-    });
-    const originalConsoleError = console.error;
-    console.error = () => {};
-    try {
-      await assert.rejects(() => service.resolveSbpCheckout(token));
-      const retries = await Promise.allSettled([
-        service.resolveSbpCheckout(token),
-        service.resolveSbpCheckout(token),
-      ]);
-      assert.deepEqual(retries.map((result) => result.status), ["rejected", "rejected"]);
-    } finally {
-      console.error = originalConsoleError;
-    }
-    assert.equal(calls.createSbpPayment, 1);
-    assert.equal(calls.releaseSbpCheckoutCreation, 0);
-  });
-}
-
-test("CANCELED webhook stores terminal state and canceled checkout cannot be reopened", async () => {
-  const externalPaymentId = "sbp-canceled-1";
-  const token = "sbp-canceled-token";
-  const { service, calls } = createRepository({
-    async loadInvoiceTokenByExternalPaymentId() {
-      return buildLoadedInvoiceToken({
-        token,
-        requested_token: externalPaymentId,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        external_payment_id: externalPaymentId,
-        status: "invoice_sent",
-        action_kind: "subscription_payment",
-      });
-    },
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        external_payment_id: externalPaymentId,
-        checkout_url: "https://sbp.example/canceled",
-        status: "canceled",
-        action_kind: "subscription_payment",
-      })];
-    },
-  });
-
-  const result = await service.evaluate(buildRequest({
-    interaction_mode: null,
-    event_type: "payment.canceled.received",
-    payment_source: "sbp",
-    external_payment_id: externalPaymentId,
-    payment_currency: "RUB",
-    provider_payment_amount: 199,
-  }));
-  assert.equal(result.reason, "payment_canceled");
-  assert.equal(calls.markSbpInvoiceCanceled, 1);
-  assert.equal(calls.recordSbpProviderEvent, 1);
-  assert.deepEqual(calls.recordSbpProviderEventArgs[0], {
-    external_payment_id: externalPaymentId,
-    provider_status: "CANCELED",
-    provider_amount: 199,
-    provider_currency: "RUB",
-    provider_payment_method: null,
-  });
-  await assert.rejects(() => service.resolveSbpCheckout(token));
-  assert.equal(calls.createSbpPayment, 0);
-});
 
 test("duplicate CANCELED webhook records provider fact and stays already-canceled", async () => {
   const externalPaymentId = "sbp-canceled-duplicate";
@@ -9125,324 +8707,16 @@ test("CANCELED webhook after paid fails closed when status conflict is not persi
   assert.equal(calls.activateSubscription, 0);
 });
 
-test("SBP successor is created only for provider retryable cancellations and local expiry", async () => {
-  const expiredAt = new Date(Date.now() - 60_000).toISOString();
-  const cases = [
-    {
-      name: "sbp_canceled",
-      overrides: { status: "canceled", failure_reason: "sbp_canceled" },
-      expectRetry: true,
-      expectExpiredMark: false,
-    },
-    {
-      name: "sbp_expired",
-      overrides: {
-        status: "invoice_sent",
-        expires_at: expiredAt,
-        external_payment_id: null,
-        checkout_url: null,
-      },
-      expectRetry: true,
-      expectExpiredMark: true,
-    },
-    {
-      name: "sibling_paid",
-      overrides: { status: "canceled", failure_reason: "sibling_paid" },
-      expectRetry: false,
-      expectExpiredMark: false,
-    },
-    {
-      name: "business_cancel",
-      overrides: { status: "canceled", failure_reason: "scene_access_activated" },
-      expectRetry: false,
-      expectExpiredMark: false,
-    },
-    {
-      name: "paid",
-      overrides: { status: "paid" },
-      expectRetry: false,
-      expectExpiredMark: false,
-    },
-    {
-      name: "fulfilled",
-      overrides: { status: "fulfilled" },
-      expectRetry: false,
-      expectExpiredMark: false,
-    },
-  ] as const;
 
-  for (const entry of cases) {
-    const originalToken = `sbp-${entry.name}`;
-    const stored = new Map<string, StoredInvoiceToken>([[
-      originalToken,
-      buildStoredInvoiceToken({
-        token: originalToken,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        sku: "payment_plan_2",
-        scene_session_id: null,
-        turn_no: null,
-        scene_turn_no: null,
-        payload_json: {
-          action_kind: "subscription_payment",
-          idempotency_key: "offer-retry",
-          subscription_days: 7,
-          subscription_sku: "payment_plan_2",
-        },
-        ...entry.overrides,
-      }),
-    ]]);
-    let upsertCount = 0;
-    const { service, calls } = createRepository({
-      async loadStoredInvoiceTokens(tokens) {
-        return tokens.flatMap((token) => {
-          const row = stored.get(token);
-          return row ? [row] : [];
-        });
-      },
-      async markSbpInvoiceExpired(token) {
-        calls.markSbpInvoiceExpired += 1;
-        const row = stored.get(token);
-        if (!row) return 0;
-        stored.set(token, buildStoredInvoiceToken({
-          ...row,
-          status: "canceled",
-          failure_reason: "sbp_expired",
-        }));
-        return 1;
-      },
-      async upsertInvoiceTokens(inputs) {
-        upsertCount += 1;
-        return (inputs as Array<{
-          token: string;
-          payload_json: Record<string, unknown>;
-          action_kind: string;
-          sku: string;
-          payment_source: "stars" | "sbp";
-          amount: number | null;
-          currency: "XTR" | "RUB";
-          amount_xtr: number | null;
-          telegram_invoice_payload: string | null;
-          expires_at: string | null;
-          invoice_title: string;
-          invoice_description: string;
-          invoice_label: string;
-          invoice_button_text: string;
-        }>).map((input) => {
-          const row = buildStoredInvoiceToken({
-            ...input,
-            scene_session_id: null,
-            turn_no: null,
-            scene_turn_no: null,
-            checkout_url: null,
-            external_payment_id: null,
-            invoice_link: null,
-            status: "invoice_sent",
-          });
-          stored.set(row.token, row);
-          return row;
-        });
-      },
-      async claimSbpCheckoutCreation(token, chatId) {
-        const row = token ? stored.get(token) : null;
-        return {
-          token,
-          chat_id: chatId,
-          checkout_url: row?.checkout_url ?? null,
-          external_payment_id: row?.external_payment_id ?? null,
-          claim_acquired: Boolean(row && !row.checkout_url),
-        };
-      },
-      async storeInvoiceLinks(items) {
-        for (const item of items as Array<{
-          token: string;
-          checkout_url?: string | null;
-          external_payment_id?: string | null;
-          expires_at?: string | null;
-        }>) {
-          const row = stored.get(item.token);
-          if (!row) continue;
-          stored.set(item.token, buildStoredInvoiceToken({
-            ...row,
-            checkout_url: item.checkout_url ?? row.checkout_url,
-            external_payment_id: item.external_payment_id ?? row.external_payment_id,
-            expires_at: item.expires_at ?? row.expires_at,
-          }));
-        }
-        return 1;
-      },
-      async loadInvoiceToken(token) {
-        const row = token ? stored.get(token) : null;
-        return row ? buildLoadedInvoiceToken({ ...row, requested_token: token }) : null;
-      },
-      async loadActiveSubscriptionOfferId() {
-        return "offer-retry";
-      },
-    });
 
-    if (entry.expectRetry) {
-      const checkout = await service.resolveSbpCheckout(originalToken);
-      assert.match(checkout, /https:\/\/sbp\.example\/checkout\//u, entry.name);
-      assert.equal(upsertCount, 1, entry.name);
-      assert.equal(calls.createSbpPayment, 1, entry.name);
-      assert.equal(calls.markSbpInvoiceExpired, entry.expectExpiredMark ? 1 : 0, entry.name);
-    } else {
-      await assert.rejects(() => service.resolveSbpCheckout(originalToken));
-      assert.equal(upsertCount, 0, entry.name);
-      assert.equal(calls.createSbpPayment, 0, entry.name);
-      assert.equal(calls.markSbpInvoiceExpired, 0, entry.name);
-    }
-  }
-});
-
-test("expired SBP checkout with provider transaction reconciles status before successor", async () => {
-  const expiredAt = new Date(Date.now() - 60_000).toISOString();
-  const cases = [
-    { name: "canceled", status: "CANCELED", expectRetry: true },
-    { name: "pending", status: "PENDING", expectRetry: false },
-    { name: "confirmed", status: "CONFIRMED", expectRetry: false },
-    { name: "chargebacked", status: "CHARGEBACKED", expectRetry: false },
-    { name: "unknown", status: null, expectRetry: false },
-    { name: "ambiguous", status: "throw", expectRetry: false },
-  ] as const;
-
-  for (const entry of cases) {
-    const originalToken = `sbp-expired-created-${entry.name}`;
-    const externalPaymentId = `external-${entry.name}`;
-    const stored = new Map<string, StoredInvoiceToken>([[
-      originalToken,
-      buildStoredInvoiceToken({
-        token: originalToken,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        sku: "payment_plan_2",
-        scene_session_id: null,
-        turn_no: null,
-        scene_turn_no: null,
-        checkout_url: `https://sbp.example/old/${entry.name}`,
-        external_payment_id: externalPaymentId,
-        expires_at: expiredAt,
-        payload_json: {
-          action_kind: "subscription_payment",
-          idempotency_key: "offer-expired-provider",
-          subscription_days: 7,
-          subscription_sku: "payment_plan_2",
-        },
-      }),
-    ]]);
-    const { service, calls } = createRepository({
-      async loadStoredInvoiceTokens(tokens) {
-        return tokens.flatMap((token) => {
-          const row = stored.get(token);
-          return row ? [row] : [];
-        });
-      },
-      async markSbpInvoiceCanceled(requestedExternalPaymentId) {
-        calls.markSbpInvoiceCanceled += 1;
-        const row = [...stored.values()].find(
-          (candidate) => candidate.external_payment_id === requestedExternalPaymentId,
-        );
-        if (!row) return 0;
-        stored.set(row.token, buildStoredInvoiceToken({
-          ...row,
-          status: "canceled",
-          failure_reason: "sbp_canceled",
-        }));
-        return 1;
-      },
-      async upsertInvoiceTokens(inputs) {
-        return (inputs as Array<{
-          token: string;
-          payload_json: Record<string, unknown>;
-          action_kind: string;
-          sku: string;
-          payment_source: "stars" | "sbp";
-          amount: number | null;
-          currency: "XTR" | "RUB";
-          amount_xtr: number | null;
-          telegram_invoice_payload: string | null;
-          expires_at: string | null;
-          invoice_title: string;
-          invoice_description: string;
-          invoice_label: string;
-          invoice_button_text: string;
-        }>).map((input) => {
-          const row = buildStoredInvoiceToken({
-            ...input,
-            scene_session_id: null,
-            turn_no: null,
-            scene_turn_no: null,
-            checkout_url: null,
-            external_payment_id: null,
-            invoice_link: null,
-            status: "invoice_sent",
-          });
-          stored.set(row.token, row);
-          return row;
-        });
-      },
-      async claimSbpCheckoutCreation(token, chatId) {
-        const row = token ? stored.get(token) : null;
-        return {
-          token,
-          chat_id: chatId,
-          checkout_url: row?.checkout_url ?? null,
-          external_payment_id: row?.external_payment_id ?? null,
-          claim_acquired: Boolean(row && !row.checkout_url),
-        };
-      },
-      async storeInvoiceLinks(items) {
-        for (const item of items as Array<{
-          token: string;
-          checkout_url?: string | null;
-          external_payment_id?: string | null;
-          expires_at?: string | null;
-        }>) {
-          const row = stored.get(item.token);
-          if (!row) continue;
-          stored.set(item.token, buildStoredInvoiceToken({
-            ...row,
-            checkout_url: item.checkout_url ?? row.checkout_url,
-            external_payment_id: item.external_payment_id ?? row.external_payment_id,
-            expires_at: item.expires_at ?? row.expires_at,
-          }));
-        }
-        return 1;
-      },
-      async loadInvoiceToken(token) {
-        const row = token ? stored.get(token) : null;
-        return row ? buildLoadedInvoiceToken({ ...row, requested_token: token }) : null;
-      },
-      async loadActiveSubscriptionOfferId() {
-        return "offer-expired-provider";
-      },
-    }, {}, {
-      async getTransactionStatus() {
-        if (entry.status === "throw") {
-          throw new SbpPaymentError("provider unavailable", "request", null, "ambiguous");
-        }
-        return entry.status;
-      },
-    });
-
-    if (entry.expectRetry) {
-      const checkout = await service.resolveSbpCheckout(originalToken);
-      assert.match(checkout, /https:\/\/sbp\.example\/checkout\//u, entry.name);
-      assert.equal(calls.markSbpInvoiceCanceled, 1, entry.name);
-      assert.equal(calls.createSbpPayment, 1, entry.name);
-    } else {
-      await assert.rejects(() => service.resolveSbpCheckout(originalToken));
-      assert.equal(calls.createSbpPayment, 0, entry.name);
-    }
-  }
+test("a canceled Telegram token can reopen its already bound historical successor without creating an order",async()=>{
+  const root=buildStoredInvoiceToken({token:"old-parent",payment_source:"sbp",amount:199,currency:"RUB",status:"canceled",
+    failure_reason:"sbp_canceled",external_payment_id:null,checkout_url:null,payload_json:buildSbpSubscriptionPayload("old-order")});
+  const link="https://checkout.example/already-created";
+  const {service,calls}=createRepository({async loadStoredInvoiceTokens([key]){
+    return key===root.token?[root]:[{...root,token:key!,status:"invoice_sent",failure_reason:null,external_payment_id:"old-provider-order",checkout_url:link}];
+  },async upsertInvoiceTokens(){assert.fail("A persisted successor must be read only");}});
+  assert.equal(await service.resolveSbpCheckout(root.token),link);assert.equal(calls.createSbpPayment,0);assert.equal(calls.claimSbpCheckoutCreation,0);
 });
 
 test("corrupt SBP successor chain fails closed", async () => {
@@ -9486,68 +8760,6 @@ test("corrupt SBP successor chain fails closed", async () => {
   assert.equal(calls.createSbpPayment, 0);
 });
 
-test("SBP state-change zero rows reload predecessor and follows persisted successor", async () => {
-  const token = "sbp-expire-race-root";
-  let predecessorReloaded = false;
-  const successorRow = (requestedToken: string) => buildStoredInvoiceToken({
-    token: requestedToken,
-    payment_source: "sbp",
-    amount: 199,
-    currency: "RUB",
-    amount_xtr: null,
-    telegram_invoice_payload: null,
-    action_kind: "subscription_payment",
-    sku: "payment_plan_2",
-    scene_session_id: null,
-    turn_no: null,
-    scene_turn_no: null,
-    checkout_url: "https://sbp.example/existing-successor",
-    external_payment_id: "existing-successor-payment",
-    payload_json: buildSbpSubscriptionPayload("offer-reload"),
-  });
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens(tokens) {
-      return tokens.flatMap((requestedToken) => {
-        if (requestedToken === token) {
-          return [buildStoredInvoiceToken({
-            token,
-            payment_source: "sbp",
-            amount: 199,
-            currency: "RUB",
-            amount_xtr: null,
-            telegram_invoice_payload: null,
-            action_kind: "subscription_payment",
-            sku: "payment_plan_2",
-            scene_session_id: null,
-            turn_no: null,
-            scene_turn_no: null,
-            expires_at: new Date(Date.now() - 60_000).toISOString(),
-            status: predecessorReloaded ? "canceled" : "invoice_sent",
-            failure_reason: predecessorReloaded ? "sbp_expired" : null,
-            payload_json: buildSbpSubscriptionPayload("offer-reload"),
-          })];
-        }
-        return requestedToken.startsWith("pay_retry_")
-          ? [successorRow(requestedToken)]
-          : [];
-      });
-    },
-    async markSbpInvoiceExpired() {
-      calls.markSbpInvoiceExpired += 1;
-      predecessorReloaded = true;
-      return 0;
-    },
-    async loadActiveSubscriptionOfferId() {
-      return "offer-reload";
-    },
-  });
-
-  const checkoutUrl = await service.resolveSbpCheckout(token);
-
-  assert.equal(checkoutUrl, "https://sbp.example/existing-successor");
-  assert.equal(calls.markSbpInvoiceExpired, 1);
-  assert.equal(calls.createSbpPayment, 0);
-});
 
 test("SBP refuses an unusable saved checkout without replacing the payment", async () => {
   const token = "existing-sbp-checkout";
@@ -9560,282 +8772,12 @@ test("SBP refuses an unusable saved checkout without replacing the payment", asy
       })];
     },
   });
-  await assert.rejects(() => service.resolveSbpCheckout(token), {code: "sbp_payment_creation_failed"});
+  await assert.rejects(() => service.resolveSbpCheckout(token), {code: "sbp_invoice_not_payable"});
   assert.equal(calls.createSbpPayment, 0);
 });
 
-test("stale initial SBP context does not create a provider transaction", async () => {
-  const token = "sbp-stale-context";
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [buildStoredInvoiceToken({
-        token,
-        payment_source: "sbp",
-        amount: 199,
-        currency: "RUB",
-        amount_xtr: null,
-        telegram_invoice_payload: null,
-        action_kind: "subscription_payment",
-        sku: "payment_plan_2",
-        scene_session_id: null,
-        turn_no: null,
-        scene_turn_no: null,
-        payload_json: buildSbpSubscriptionPayload("old-offer"),
-      })];
-    },
-    async claimSbpCheckoutCreation(requestedToken, chatId) {
-      return {
-        token: requestedToken,
-        chat_id: chatId,
-        checkout_url: null,
-        external_payment_id: null,
-        claim_acquired: true,
-      };
-    },
-    async loadActiveSubscriptionOfferId() {
-      return "new-offer";
-    },
-  });
 
-  await assert.rejects(
-    () => service.resolveSbpCheckout(token),
-    (error: unknown) => error instanceof Error
-      && "code" in error
-      && error.code === "sbp_successor_context_stale",
-  );
-  assert.equal(calls.createSbpPayment, 0);
-  assert.equal(calls.releaseSbpCheckoutCreation, 1);
-});
 
-test("SBP checkout is not returned when row becomes sibling-paid after provider create", async () => {
-  const token = "sbp-post-create-sibling-paid";
-  let stored = buildStoredInvoiceToken({
-    token,
-    payment_source: "sbp",
-    amount: 199,
-    currency: "RUB",
-    amount_xtr: null,
-    telegram_invoice_payload: null,
-    action_kind: "subscription_payment",
-    sku: "payment_plan_2",
-    scene_session_id: null,
-    turn_no: null,
-    scene_turn_no: null,
-    payload_json: buildSbpSubscriptionPayload(),
-  });
-  const { service, calls } = createRepository({
-    async loadStoredInvoiceTokens() {
-      return [stored];
-    },
-    async claimSbpCheckoutCreation(requestedToken, chatId) {
-      return {
-        token: requestedToken,
-        chat_id: chatId,
-        checkout_url: stored.checkout_url ?? null,
-        external_payment_id: stored.external_payment_id ?? null,
-        claim_acquired: stored.checkout_url == null,
-      };
-    },
-    async storeInvoiceLinks(items) {
-      calls.storeInvoiceLinks += 1;
-      const [item] = items as Array<{
-        checkout_url?: string | null;
-        external_payment_id?: string | null;
-        expires_at?: string | null;
-      }>;
-      stored = buildStoredInvoiceToken({
-        ...stored,
-        checkout_url: item?.checkout_url ?? stored.checkout_url,
-        external_payment_id: item?.external_payment_id ?? stored.external_payment_id,
-        expires_at: item?.expires_at ?? stored.expires_at,
-        status: "canceled",
-        failure_reason: "sibling_paid",
-      });
-      return 1;
-    },
-    async loadInvoiceToken() {
-      return buildLoadedInvoiceToken({
-        ...stored,
-        requested_token: token,
-      });
-    },
-  });
-
-  await assert.rejects(
-    () => service.resolveSbpCheckout(token),
-    (error: unknown) => error instanceof Error
-      && "code" in error
-      && error.code === "sbp_invoice_status_invalid",
-  );
-  await assert.rejects(() => service.resolveSbpCheckout(token));
-  assert.equal(calls.createSbpPayment, 1);
-  assert.equal(calls.storeInvoiceLinks, 1);
-});
-
-test("canceled subscription attempt rolls over to a new SBP token and transaction", async () => {
-  const previousEnabled = config.SBP_ENABLED;
-  const previousPlans = config.MEDIA_SUBSCRIPTION_PLANS_JSON;
-  config.SBP_ENABLED = true;
-  config.MEDIA_SUBSCRIPTION_PLANS_JSON = [{
-    sku: "payment_plan_retry",
-    days: 7,
-    amount_xtr: 100,
-    amount_rub: 199,
-    title: "text",
-    description: "text",
-    label: "text",
-    button_text: "text",
-  }];
-
-  const stored = new Map<string, StoredInvoiceToken>();
-  const claims = new Set<string>();
-  try {
-    const { service, calls } = createRepository({
-      async upsertInvoiceTokens(inputs) {
-        const source = inputs as Array<{
-          token: string;
-          kind: string;
-          chat_id: number;
-          scene_session_id: string | null;
-          turn_no: number | null;
-          scene_turn_no: number | null;
-          payload_json: Record<string, unknown>;
-          action_kind: string;
-          sku: string;
-          payment_source: "stars" | "sbp";
-          amount: number | null;
-          currency: "XTR" | "RUB";
-          amount_xtr: number | null;
-          telegram_invoice_payload: string | null;
-          expires_at: string | null;
-          invoice_title: string;
-          invoice_description: string;
-          invoice_label: string;
-          invoice_button_text: string;
-        }>;
-        return source.map((input) => {
-          const existing = stored.get(input.token);
-          if (existing) return existing;
-          const row = buildStoredInvoiceToken({
-            ...input,
-            checkout_url: null,
-            external_payment_id: null,
-            invoice_link: null,
-            status: "invoice_sent",
-            stored: true,
-          });
-          stored.set(row.token, row);
-          return row;
-        });
-      },
-      async loadStoredInvoiceTokens(tokens) {
-        return tokens.flatMap((token) => {
-          const row = stored.get(token);
-          return row ? [row] : [];
-        });
-      },
-      async claimSbpCheckoutCreation(token, chatId) {
-        const row = token ? stored.get(token) : null;
-        const acquired = Boolean(row && !row.checkout_url && !claims.has(row.token));
-        if (row && acquired) claims.add(row.token);
-        return {
-          token,
-          chat_id: chatId,
-          checkout_url: row?.checkout_url ?? null,
-          external_payment_id: row?.external_payment_id ?? null,
-          claim_acquired: acquired,
-        };
-      },
-      async storeInvoiceLinks(items) {
-        const source = items as Array<{
-          token: string;
-          checkout_url?: string | null;
-          external_payment_id?: string | null;
-          invoice_link?: string | null;
-        }>;
-        for (const item of source) {
-          const row = stored.get(item.token);
-          if (!row) continue;
-          stored.set(item.token, buildStoredInvoiceToken({
-            ...row,
-            checkout_url: item.checkout_url ?? item.invoice_link ?? row.checkout_url,
-            invoice_link: row.payment_source === "stars"
-              ? item.invoice_link ?? item.checkout_url ?? row.invoice_link
-              : row.invoice_link,
-            external_payment_id: item.external_payment_id ?? row.external_payment_id,
-          }));
-        }
-        return source.filter((item) => stored.has(item.token)).length;
-      },
-      async loadInvoiceToken(token) {
-        const row = token ? stored.get(token) : null;
-        return row ? buildLoadedInvoiceToken({ ...row, requested_token: token }) : null;
-      },
-      async loadInvoiceTokenByExternalPaymentId(externalPaymentId) {
-        const row = [...stored.values()].find(
-          (candidate) => candidate.external_payment_id === externalPaymentId,
-        );
-        return row
-          ? buildLoadedInvoiceToken({ ...row, requested_token: externalPaymentId })
-          : null;
-      },
-      async markSbpInvoiceCanceled(externalPaymentId) {
-        const row = [...stored.values()].find(
-          (candidate) => candidate.external_payment_id === externalPaymentId,
-        );
-        if (!row) return 0;
-        stored.set(row.token, buildStoredInvoiceToken({
-          ...row,
-          status: "canceled",
-          failure_reason: "sbp_canceled",
-        }));
-        return 1;
-      },
-      async loadActiveSubscriptionOfferId() {
-        return "same-user-purchase";
-      },
-    });
-
-    const request = buildRequest({
-      interaction_mode: "subscription_offer",
-      idempotency_key: "same-user-purchase",
-      subscription_offer_reason: "subscription_command",
-    });
-    const offerA = await service.evaluate(request);
-    const tokenA = firstOfferPaymentOption(offerA.subscription_offer_items?.[0], "sbp")?.token;
-    assert.ok(tokenA);
-    await service.resolveSbpCheckout(tokenA);
-    const externalA = stored.get(tokenA)?.external_payment_id;
-    assert.ok(externalA);
-
-    const canceled = await service.evaluate(buildRequest({
-      interaction_mode: null,
-      event_type: "payment.canceled.received",
-      payment_source: "sbp",
-      external_payment_id: externalA,
-      payment_currency: "RUB",
-      provider_payment_amount: 199,
-    }));
-    assert.equal(canceled.reason, "payment_canceled");
-
-    const offerB = await service.evaluate(request);
-    const tokenB = firstOfferPaymentOption(offerB.subscription_offer_items?.[0], "sbp")?.token;
-    assert.ok(tokenB);
-    assert.notEqual(tokenB, tokenA);
-    assert.equal(stored.get(tokenA)?.status, "canceled");
-
-    const checkoutB = await service.resolveSbpCheckout(tokenB);
-    const repeatedCheckoutB = await service.resolveSbpCheckout(tokenB);
-    const repeatedOldCheckout = await service.resolveSbpCheckout(tokenA);
-    assert.equal(checkoutB, repeatedCheckoutB);
-    assert.equal(checkoutB, repeatedOldCheckout);
-    assert.notEqual(stored.get(tokenB)?.external_payment_id, externalA);
-    assert.equal(calls.createSbpPayment, 2);
-  } finally {
-    config.SBP_ENABLED = previousEnabled;
-    config.MEDIA_SUBSCRIPTION_PLANS_JSON = previousPlans;
-  }
-});
 
 test("CONFIRMED after local cancellation records an explicit status conflict", async () => {
   const externalPaymentId = "sbp-conflict-1";
@@ -10138,7 +9080,7 @@ test("missing photo_sku fails closed before Telegram invoice creation", async ()
   assert.equal(calls.createSbpPayment, 0);
 });
 
-test("scene unlock reveal returns a lazy SBP URL without creating a provider transaction", async () => {
+test("scene unlock reveal exposes only the Stars checkout", async () => {
   const previousEnabled = config.SBP_ENABLED;
   const previousPlans = config.MEDIA_ACTION_PLANS_JSON;
   config.SBP_ENABLED = true;
@@ -10190,14 +9132,8 @@ test("scene unlock reveal returns a lazy SBP URL without creating a provider tra
       event_type: "callback_query.received",
       callback_data: "scene-lazy-token",
     }));
-    assert.equal(result.payment_options?.length, 2);
-    const sbpOption = findPaymentOption(result.payment_options, "sbp");
-    assert.match(sbpOption?.token ?? "", /^pay_[0-9a-f]{32}:sbp$/u);
-    assert.ok(Buffer.byteLength(sbpOption?.token ?? "", "utf8") < 64);
-    assert.equal(
-      sbpOption?.checkout_url,
-      `https://gateway.example/v1/pay/sbp/${encodeURIComponent(sbpOption?.token ?? "")}`,
-    );
+    assert.equal(result.payment_options?.length, 1);
+    assert.equal(findPaymentOption(result.payment_options, "sbp"), null);
     assert.equal(calls.createSbpPayment, 0);
   } finally {
     config.SBP_ENABLED = previousEnabled;
@@ -10206,7 +9142,7 @@ test("scene unlock reveal returns a lazy SBP URL without creating a provider tra
 });
 
 for (const flow of ["feature", "scene_unlock"] as const) {
-  test(`${flow} payment rolls a canceled SBP attempt to fresh lazy payment tokens`, async () => {
+  test(`${flow} payment does not roll over a canceled legacy SBP attempt`, async () => {
     const previousEnabled = config.SBP_ENABLED;
     const previousPlans = config.MEDIA_ACTION_PLANS_JSON;
     config.SBP_ENABLED = true;
@@ -10313,14 +9249,13 @@ for (const flow of ["feature", "scene_unlock"] as const) {
           callback_data: "scene-retry-entry",
         }));
       const options = result.payment_options ?? [];
-      assert.equal(options.length, 2);
+      assert.equal(options.length, 1);
       const starsOption = findPaymentOption(options, "stars");
       const sbpOption = findPaymentOption(options, "sbp");
       assert.ok(starsOption);
-      assert.ok(sbpOption?.token.startsWith("pay_retry_"));
-      assert.match(sbpOption?.checkout_url ?? "", /\/v1\/pay\/sbp\//u);
+      assert.equal(sbpOption,null);
       assert.equal(calls.createSbpPayment, 0);
-      assert.equal(upsertCount, 2);
+      assert.equal(upsertCount, 1);
     } finally {
       config.SBP_ENABLED = previousEnabled;
       config.MEDIA_ACTION_PLANS_JSON = previousPlans;

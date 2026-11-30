@@ -116,7 +116,7 @@ export class StarsProvider implements PaymentProvider {
 /** Uses the existing Platega transport, retaining integer RUB and old checkout semantics. */
 export class SbpProvider implements PaymentProvider {
   readonly id = "sbp";
-  readonly platforms = ["telegram", "web"] as const;
+  readonly platforms = ["web"] as const;
   constructor(private readonly client: SbpPaymentClient) {}
   async create(input: ProviderCreateInput): Promise<ProviderCheckout> {
     if (input.currency.toUpperCase() !== "RUB" || !(Number.isSafeInteger(input.chat_id)&&input.chat_id!>0)&&!(input.chat_id==null&&/^[a-z0-9]{8}$/u.test(input.user_id??''))) throw new ProviderError("invalid_sbp_context", "definite_failure", 400);

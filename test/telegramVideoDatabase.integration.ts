@@ -7,7 +7,7 @@ import {installTestEnv,testTelegramUxCopy} from './testEnv.js';
 test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol',async t=>{
   const url=process.env.TEST_DATABASE_URL;if(!url)throw Error('TEST_DATABASE_URL required');
   const location=new URL(url);assert.ok(['localhost','127.0.0.1'].includes(location.hostname)&&location.pathname.includes('test'));
-  process.env.DATABASE_URL=url;installTestEnv();process.env.MEDIA_VIDEO_ENABLED='true';process.env.SBP_ENABLED='false';
+  process.env.NODE_ENV='test';process.env.DATABASE_URL=url;installTestEnv();process.env.MEDIA_VIDEO_ENABLED='true';process.env.SBP_ENABLED='false';
   const plan={amount_xtr:100,amount_rub:500,title:'Synthetic',description:'Neutral fixture',label:'Video',button_text:'Buy'};
   process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,sku:'tg_base',days:14},{...plan,sku:'tg_full',tier:'full',days:30,amount_xtr:300,amount_rub:1500}]);
   process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{...plan,sku:'tg_photo'}]);
@@ -110,9 +110,15 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
       subscription_offer_reason:'subscription_command',idempotency_key:'sbp-base-'+randomUUID()});
     await service.evaluate({interaction_mode:'finalize_subscription_offer',chat_id:f.chatId,offer_message_id:f.panel,
       subscription_invoice_tokens:menu.subscription_invoice_tokens});
-    const option=menu.subscription_offer_items?.find(item=>item.sku==='tg_base')?.payment_options.find(item=>item.source==='sbp');
-    assert.ok(option);
-    assert.equal(await service.resolveSbpCheckout(option.token),'https://provider.invalid/pay/'+option.token);
+    const stars=menu.subscription_offer_items?.find(item=>item.sku==='tg_base')?.payment_options.find(item=>item.source==='stars');
+    assert.ok(stars);const original=await repo.loadInvoiceToken(stars.token,f.chatId);
+    assert.ok(original?.payload_json);
+    const option={...stars,token:'legacy-sbp-'+randomUUID(),amount:199},link='https://provider.invalid/pay/'+option.token;
+    await repo.upsertInvoiceTokens([{token:option.token,kind:'invoice_payload',chat_id:f.chatId,scene_session_id:null,turn_no:null,scene_turn_no:null,
+      action_kind:'subscription_payment',sku:'tg_base',payload_json:original.payload_json,payment_source:'sbp',amount:option.amount,
+      currency:'RUB',amount_xtr:null,telegram_invoice_payload:null,checkout_url:link,external_payment_id:'fixture-'+option.token,expires_at:null,
+      invoice_title:option.title,invoice_description:option.description,invoice_label:option.label,invoice_button_text:option.button_text}]);
+    assert.equal(await service.resolveSbpCheckout(option.token),link);
     const before=await repo.loadInvoiceToken(option.token,f.chatId);
     assert.ok(before?.external_payment_id);
     await db`UPDATE public.users SET subscription_sku='tg_full',subscription_until=now()+interval '30 days',
@@ -217,7 +223,7 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
     const latest={inline_keyboard:[[{text:'Latest',callback_data:'latest-next'}],[{text:'Video',callback_data:f.initial.video!.animate_callback_data}]]};
     await videos.storePanel(f.chatId,f.panel,latest,'new-signature',randomUUID());
     const done=await service.evaluate({interaction_mode:'finalize_video_delivery',delivery_id:first.delivery_id,claim_token:retry.claim_token,delivery_success:true,sent_message_id:f.panel});
-    assert.equal(done.delivered,true);assert.deepEqual(done.reply_markup,latest);assert.ok(done.video_control_tokens?.includes(f.initial.video!.animate_callback_data!));
+    assert.equal(done.delivered,true);assert.deepEqual(done.reply_markup,{inline_keyboard:[latest.inline_keyboard[0]]},'unrelated navigation survives while the obsolete video action is retired');assert.ok(done.video_control_tokens?.includes(f.initial.video!.animate_callback_data!));
     const viewToken=done.video_panel_video_callback_data!;
     assert.ok(viewToken);
     const payOffer=f.initial.video!.chat_offer_callback_data!;
@@ -251,7 +257,7 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
     assert.equal(repeated.video_panel_reconcile,undefined);
     const unlock=await service.evaluate({event_type:'callback_query.received',chat_id:f.chatId,telegram_chat_id:f.telegram,
       callback_data:ready.video.animate_callback_data,inbound_message_id:f.panel,raw_update:{callback_query:{message:{reply_markup:shown}}}});
-    assert.equal(unlock.target_message_id,f.panel);assert.deepEqual(unlock.commerce_ui?.products.map(p=>p.feature_key),['video_unlock','video_pass']);
+    assert.equal(unlock.target_message_id,f.panel);assert.deepEqual(unlock.commerce_ui?.products.map(p=>p.feature_key),['scene_unlock','video_unlock','video_pass','base','full']);
     assert.ok(!unlock.video_control_tokens?.includes(scene));
   });
   await t.test('Telegram pass-only upgrade uses paid scene proof and preserves the original Stars quote',async()=>{
@@ -297,14 +303,21 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
     const context=await service.evaluate({interaction_mode:'video_context',chat_id:f.chatId,telegram_chat_id:f.telegram,scene_session_id:f.scene,media_signature:f.signature,panel_message_id:f.panel});
     assert.equal(context.video?.consumed,true);assert.equal(context.video?.animate_callback_data,undefined);
   });
-  await t.test('PAY-01/02/03: RU and EN can execute both enabled providers at their immutable invoice amounts',async(st)=>{
+  await t.test('PAY-01/02/03: RU, EN and AR offer Stars for every Telegram product at its immutable invoice amount',async(st)=>{
     const {config}=await import('../src/config.js');
     const origSbp=config.SBP_ENABLED,origUrl=config.GATEWAY_PUBLIC_URL;
     config.SBP_ENABLED=true;config.GATEWAY_PUBLIC_URL='https://merchant.invalid';
     st.after(()=>{config.SBP_ENABLED=origSbp;config.GATEWAY_PUBLIC_URL=origUrl;});
-    for(const language of ['ru','en'] as const){
+    const {buildApp}=await import('../src/server.js');
+    const http=buildApp({logger:false,mediaCommerceDecisionService:service,sbpCheckoutService:service});
+    const origin=await http.listen({host:'127.0.0.1',port:0});st.after(()=>http.close());
+    const gateway=async(input:Record<string,unknown>)=>{
+      const result=await fetch(origin+'/v1/media-commerce-decision',{method:'POST',headers:{'content-type':'application/json','x-internal-api-key':config.INTERNAL_API_KEY},body:JSON.stringify(input)});
+      assert.equal(result.status,200);return result.json() as ReturnType<typeof service.evaluate>;
+    };
+    for(const language of ['ru','en','ar'] as const){
       const f=await fixture();await accounts.updateMe(f.userId,{language});
-      const click=(token:string)=>service.evaluate({event_type:'callback_query.received',chat_id:f.chatId,telegram_chat_id:f.telegram,
+      const click=(token:string)=>gateway({event_type:'callback_query.received',chat_id:f.chatId,telegram_chat_id:f.telegram,
         inbound_message_id:f.panel,callback_data:token,raw_update:{callback_query:{message:{message_id:f.panel,chat:{id:f.telegram},reply_markup:f.markup}}}});
       const select=async(token:string,key:string)=>{const stage=await click(token);
         const product=stage.commerce_ui!.products.find(p=>p.feature_key===key);
@@ -313,18 +326,15 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
       const check=async(key:string,response:Awaited<ReturnType<typeof click>>)=>{
         assert.equal(response.commerce_ui?.step,'payment',language+' '+key+' '+response.reason);
         const options=response.commerce_ui!.payment_options!;
-        assert.deepEqual(options.map(o=>o.source).sort(),['sbp','stars'],language+' '+key);
+        assert.deepEqual(options.map(o=>o.source),['stars'],language+' '+key);
         for(const opt of options){
           const [stored]=await db`SELECT chat_id,action_kind,payload_json,amount,currency FROM public.interaction_tokens WHERE token=${opt.token}`;
           assert.equal(Number(stored!.chat_id),f.chatId);assert.equal(stored!.amount,opt.amount);assert.equal(stored!.currency,opt.currency);
           if(opt.source==='stars'){
             assert.match(opt.checkout_url,/^https:\/\/example\.invalid\/pay\//);
-            const valid=await service.evaluate({event_type:'payment.pre_checkout.received',chat_id:f.chatId,invoice_payload:opt.token,
+            const valid=await gateway({event_type:'payment.pre_checkout.received',chat_id:f.chatId,invoice_payload:opt.token,
               pre_checkout_query_id:'check-'+opt.token,payment_currency:'XTR',payment_total_amount:opt.amount});
             assert.equal(valid.precheckout_ok,true,key+' '+valid.reason);
-          }else{
-            assert.ok(opt.checkout_url.endsWith('/v1/pay/sbp/'+encodeURIComponent(opt.token)));
-            assert.equal(await service.resolveSbpCheckout(opt.token),'https://provider.invalid/pay/'+opt.token);
           }
           if(key==='scene_unlock'||key.includes('video_pass'))assert.equal(stored!.payload_json.duration_days,7);
         }
@@ -359,7 +369,11 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
       await check('photo_unlock',await click(entry));
       const paidScene=await select(f.initial.commerce_ui!.actions.scene!,'scene_unlock');
       const source=paidScene.commerce_ui!.payment_options!.find(o=>o.source==='stars')!;
-      await pay(f.chatId,source.token);
+      const charge={event_type:'payment.success.received',chat_id:f.chatId,invoice_payload:source.token,payment_currency:'XTR',payment_total_amount:source.amount,telegram_payment_charge_id:'g4-'+source.token,provider_payment_charge_id:'provider-'+source.token};
+      await gateway(charge);await gateway(charge);
+      const [grant]=await db`SELECT status,telegram_payment_charge_id FROM public.interaction_tokens WHERE token=${source.token}`;
+      assert.deepEqual({...grant},{status:'fulfilled',telegram_payment_charge_id:charge.telegram_payment_charge_id});
+
       const upgrade=await select(f.initial.commerce_ui!.actions.scene!,'video_pass');
       assert.equal(upgrade.commerce_ui!.products[0]!.purchase_variant,'scene_unlock_upgrade');
       await check('video_pass upgrade',upgrade);

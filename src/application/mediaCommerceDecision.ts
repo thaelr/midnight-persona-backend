@@ -9,7 +9,7 @@ import type { WebProductPlan } from '../web/commerceTypes.js';
 import { toAbTestContext } from '../modules/experiments/abTesting.js';
 import type { AbTestContext, AbTestSelection, SubscriptionOfferExperimentParams } from '../modules/experiments/abTesting.js';
 import { config } from '../config.js';
-import { getMediaLanguage, getMediaCommerceCopy, getMediaPaymentMethods, getMediaUxCopy, runWithMediaLocalization } from '../mediaLocalization.js';
+import { getMediaCommerceCopy, getMediaPaymentMethods, getMediaUxCopy, runWithMediaLocalization } from '../mediaLocalization.js';
 import { normalizeUnlockedItems, buildCallbackTokenRow, buildMediaAction, normalizeNextUnseen } from '../modules/media/mediaAction.js';
 import { buildPhotoInvoiceInput } from '../modules/commerce/photoInvoice.js';
 import { invoiceSubscriptionTier, normalizeFeatureKeyValue, normalizePaymentSource } from '../modules/commerce/paymentFlow.js';
@@ -22,11 +22,10 @@ import type { MediaCommerceDecisionRequest } from '../mediaCommerce/requestSchem
 import { formatFreeBalances } from '../freeBalanceFormatter.js';
 import { TelegramStarsPaymentAdapter } from '../payments/stars.js';
 import type { StarsInvoiceClient } from '../payments/stars.js';
-import { SbpPaymentAdapter } from '../payments/sbp.js';
 import type { SbpPaymentClient } from '../payments/sbp.js';
 import type { CommerceUi, CommerceSurface, CommerceProduct, CommerceCapabilitiesV1, MediaCommerceDecisionResponse, MediaCommerceRoute, InteractionTokenRow, MediaContext, MediaPaymentOption, MediaSubscriptionOfferReason, MediaOfferStats, PaymentUiCopy, PaymentSource, StoredInvoiceToken } from '../mediaCommerceTypes.js';
 import { MediaCommerceOperationError, runRepositoryOperation } from '../mediaCommerce/operations.js';
-import { getInvoicePurchaseId, getInvoiceFeatureKey, buildPurchaseGroupKey, buildSbpGatewayRow, upsertCurrentPaymentAttempts, resolveSbpCheckout, prepareRenderablePaymentRows } from '../modules/commerce/checkout.js';
+import { getInvoicePurchaseId, getInvoiceFeatureKey, buildPurchaseGroupKey, upsertCurrentPaymentAttempts, resolveSbpCheckout, prepareRenderablePaymentRows } from '../modules/commerce/checkout.js';
 import { applySubscriptionPlanOverrides, applySceneUnlockOverride } from '../modules/products/planOverrides.js';
 import type { MediaRepository } from '../mediaCommerce/repositoryContract.js';
 import { evaluatePrecheckout, evaluatePaymentSuccess } from '../modules/commerce/paymentLifecycle.js';
@@ -379,24 +378,17 @@ export class MediaCommerceDecisionService {
         } : {})})),
     ];
   }
-  private readonly uncertainSbpCheckouts = new Map<
-    string,
-    { external_payment_id: string | null; checkout_url: string | null }
-  >();
-
   readonly resolveSbpCheckout: (tokenInput: string) => Promise<string>;
 
   constructor(
     private readonly repository: MediaRepository,
     private readonly starsClient: StarsInvoiceClient = new TelegramStarsPaymentAdapter(),
-    private readonly sbpClient: SbpPaymentClient | null = config.SBP_ENABLED
-      ? new SbpPaymentAdapter()
-      : null,
+    _legacySbpClient: SbpPaymentClient | null = null,
     private readonly videos: VideoCommerceRepository = new VideoCommerceRepository(),
     private readonly videoSigner: typeof signVideoUrl = signVideoUrl,
     private readonly localization: MediaLocalizationReader | null = null,
   ) {
-    this.resolveSbpCheckout = resolveSbpCheckout.bind(null, this.repository, this.sbpClient, this.videos, this.uncertainSbpCheckouts);
+    this.resolveSbpCheckout = resolveSbpCheckout.bind(null, this.repository, this.videos);
   }
 
   async evaluate(
@@ -576,11 +568,9 @@ export class MediaCommerceDecisionService {
   }
 
   private commerceItem(plan:NonNullable<ReturnType<typeof resolveActionPlanByFeatureKey>>,key:string,token:string|undefined,
-    variant?:string,validUntil?:string|null,selectedSource?:PaymentSource|null):CommerceProduct|null {
+    variant?:string,validUntil?:string|null):CommerceProduct|null {
     const prices = getPaymentPrices(plan);
-    // Preserve the legacy scalar projection; renderers select from all prices.
-    const preferred = getMediaLanguage()==='en' || selectedSource==='stars' ? 'stars' : 'sbp';
-    const price = prices.find(item=>item.source===preferred) ?? prices[0];
+    const price = prices[0];
     if(!price)return null;
     const labelKey=variant==='scene_unlock_upgrade'?variant:key;
     const copy=parseJsonObject(parseJsonObject(getMediaCommerceCopy().product_types)?.[labelKey]);
@@ -609,7 +599,7 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
         const upgrades=plans.flatMap(plan=>{
             const quote=eligibleFullUpgrade(plan,plan.tier,nominal,false);
             if(!quote)return [];
-            if(quote.amount_xtr<=0&&(quote.amount_rub==null||quote.amount_rub<=0||!config.SBP_ENABLED))return [];
+            if(quote.amount_xtr<=0)return [];
             return [{...plan,...quote,amount_rub:quote.amount_rub&&quote.amount_rub>0?quote.amount_rub:null,
               subscription_change:'upgrade' as const,upgrade_base_sku:quote.base_sku,
               upgrade_discount_percent:config.MEDIA_UPGRADE_DISCOUNT_PERCENT,
@@ -623,11 +613,9 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
     return {plans,context,activeSku,nominal};
   }
 
-  private subscriptionCommerceItem(plan:Awaited<ReturnType<MediaCommerceDecisionService['availableSubscriptionPlans']>>['plans'][number],
-    selectedSource?:PaymentSource|null):CommerceProduct|null {
+  private subscriptionCommerceItem(plan:Awaited<ReturnType<MediaCommerceDecisionService['availableSubscriptionPlans']>>['plans'][number]):CommerceProduct|null {
     const prices=getPaymentPrices(plan);
-    const preferred=getMediaLanguage()==='en'||selectedSource==='stars'?'stars':'sbp';
-    const price=prices.find(item=>item.source===preferred)??prices[0];
+    const price=prices[0];
     if(!price)return null;
     const tier=plan.tier==='full'?'full':'base';
     return {feature_key:tier,sku:plan.sku,subscription_tier:tier,duration_days:plan.days,
@@ -735,13 +723,12 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
       if(!plan)continue;
       const variant=plan.feature_key==='video_pass'?passPlan?.purchase_variant:undefined;
       const item=this.commerceItem(plan,plan.feature_key,undefined,variant,
-        plan.feature_key==='video_pass'?offer.video_pass_valid_until:offer.scene_access_valid_until,
-        base.selected_payment_source);
+        plan.feature_key==='video_pass'?offer.video_pass_valid_until:offer.scene_access_valid_until);
       if(item)products.push({...item,...(hasVideoGift(plan.feature_key,offer)?{gift_available:true}:{})});
     }
     for(const sub of base.subscription_offer_items??[]){
       const opts=sub.payment_options.filter(o=>o.payment_kind==='subscription' && getMediaPaymentMethods().includes(o.source));
-      const opt=opts.find(o=>o.source===(base.selected_payment_source??(getMediaLanguage()==='en'?'stars':'sbp')))??opts[0];
+      const opt=opts[0];
       if(!opt||!sub.sku)continue;
       const row=this.videoToken(base,'commerce_account_pay',{...snap,sku:sub.sku,sub_tokens:opts.map(o=>o.token)});
       rows.push(row);
@@ -757,7 +744,7 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
     }
     if(availableSubscriptions){
       products.push(...availableSubscriptions.plans.flatMap(plan=>{
-        const item=this.subscriptionCommerceItem(plan,base.selected_payment_source);
+        const item=this.subscriptionCommerceItem(plan);
         return item?[item]:[];
       }));
     }
@@ -769,7 +756,7 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
         const row=this.videoToken(base,'commerce_photo_pay',{...snap,photo_token:photoEntry.token,photo_sku:plan.sku});
         const copy=parseJsonObject(parseJsonObject(getMediaCommerceCopy().product_types)?.photo);
         const prices=getPaymentPrices(plan);
-        const price=prices.find(item=>item.currency===(getMediaLanguage()==='en'?'XTR':'RUB'))??prices[0];
+        const price=prices[0];
         if(price){
           rows.push(row);
           products.push({feature_key:'photo_unlock',sku:plan.sku,label_key:'photo',label:typeof copy?.title==='string'?copy.title:plan.title,
@@ -791,8 +778,7 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
           purchase_variant:variant??null,quoted_xtr:plan.amount_xtr,quoted_rub:plan.amount_rub??null,
           video_id:productStep==='video'?ctx?.video?.video_id??null:null});
         const item=this.commerceItem(plan,plan.feature_key,row.token,variant,
-          plan.feature_key==='video_pass'?offer.video_pass_valid_until:offer.scene_access_valid_until,
-          base.selected_payment_source);
+          plan.feature_key==='video_pass'?offer.video_pass_valid_until:offer.scene_access_valid_until);
         if(item){capabilityRows.push(row);capabilityProducts.push({...item,purchase_context:purchaseContext,
           ...(hasVideoGift(plan.feature_key,offer)?{gift_available:true}:{})});}
       };
@@ -857,6 +843,15 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
     const kind=surface==='subscription'||surface==='daily_messages'?'subscription':'photo';
     const ui:CommerceUi={surface,step:'root',actions,products,return_context:root??{kind,message_id:panel,
       text:snap.root_text,entities:snap.root_entities}};
+    if(surface==='daily_messages' && base.source!=='commerce_subscriptions'){
+      const copy=getMediaUxCopy().commerce_ui;
+      const canUnlock=Boolean(actions.bonus_scene || products.some(product=>product.feature_key==='scene_unlock'));
+      const text=canUnlock?copy?.daily_messages_with_web_unlock:copy?.daily_messages_with_web;
+      if(text && copy?.continue_on_web){
+        const url=await this.repository.getTelegramWebContinuationUrl?.(base.chat_id,offer.user_id);
+        if(url)ui.web_continuation={url,button_text:copy.continue_on_web,text};
+      }
+    }
     const video:VideoUi={available:videoAvailable,consumed:!!ctx?.panel_delivered,full_active:offer.full_active,video_pass_active:offer.video_pass_active,
       animate_callback_data:actions.video,chat_offer_callback_data:actions.scene};
     // Token rows also serve the existing non-UI callers. The renderer uses the separately authorized actions.
@@ -1007,9 +1002,7 @@ base={
           scene_turn_no:normalizeNonNegativeInteger(source.scene_turn_no),panel_text:root.text??null,panel_entities_json:root.entities??[]});
         key='photo_unlock';
       }
-      const opt=options.find(o=>o.source===base.selected_payment_source)
-  ??options.find(o=>o.currency===(getMediaLanguage()==='en'?'XTR':'RUB'))
-  ??options[0];
+      const opt=options.find(o=>o.source==='stars');
       if(!opt)return stale();
       const product:CommerceProduct={feature_key:key,sku,label_key:key,title:opt.title,label:opt.title,description:opt.description,
         amount:opt.amount,original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPrices(options),callback_data:String(base.callback_data)};
@@ -1057,15 +1050,14 @@ base={
   variant,
   plan.feature_key==='video_pass'
     ? offer.video_pass_valid_until
-    : offer.scene_access_valid_until,
-  base.selected_payment_source
+    : offer.scene_access_valid_until
 );
       if(item){if(!selected)rows.push(row);products.push({...item,...(hasVideoGift(plan.feature_key,offer)?{gift_available:true}:{})});}
     }
     const actions:CommerceUi['actions']={back:back.token};
     const subscriptions=await this.availableSubscriptionPlans(base.chat_id!,base.scene_session_id??null,abParams,ctx,offer.full_active);
     const subscriptionProducts=subscriptions.plans.flatMap(plan=>{
-      const item=this.subscriptionCommerceItem(plan,base.selected_payment_source);
+      const item=this.subscriptionCommerceItem(plan);
       return item?[item]:[];
     });
     products.push(...subscriptionProducts);
@@ -1174,8 +1166,7 @@ base={
     const tier=selectedSku===undefined?undefined:invoiceSubscriptionTier(rows[0]!.payload_json);
     const active=await this.repository.loadActiveSubscriptionOfferId(base.chat_id!,tier);
     return rows.filter(row=>active && active===row.payload_json.idempotency_key &&
-      (tier===undefined || invoiceSubscriptionTier(row.payload_json)===tier))
-      .map(row=>row.payment_source==='sbp'?buildSbpGatewayRow(row):row);
+      (tier===undefined || invoiceSubscriptionTier(row.payload_json)===tier));
   }
 
   /**
@@ -1466,7 +1457,7 @@ base={
       });
       return rows;
     });
-    const stored = await upsertCurrentPaymentAttempts(this.repository, this.videos, inputs,'video');
+    const stored = await upsertCurrentPaymentAttempts(this.repository, inputs,'video');
     const rendered = await prepareRenderablePaymentRows(this.repository, this.starsClient, stored,'video');
     const options = rendered.map(buildPaymentOption);
     return {...frozen,operation:'video_ui_ready',video:{available:!passOnly,consumed:false,
@@ -1607,7 +1598,7 @@ base={
       return [];
     }
 
-    const rows = await upsertCurrentPaymentAttempts(this.repository, this.videos, 
+    const rows = await upsertCurrentPaymentAttempts(this.repository,
       buildSceneUnlockPaymentInputs({
         chat_id: input.chat_id,
         scene_session_id: input.scene_session_id,
@@ -1727,12 +1718,6 @@ base={
     if(methods.includes('stars')){
       const stored=await this.repository.upsertInvoiceToken(stars);
       if(stored)rows.push(stored);
-    }
-    if(methods.includes('sbp') && plan.amount_rub!=null){
-      const rub=buildPaymentInputs({base_token:stars.token,chat_id:input.chat_id,scene_session_id:input.scene_session_id,
-        turn_no:input.turn_no,scene_turn_no:input.scene_turn_no,action_kind:'photo_payment',plan,payload_json:stars.payload_json})
-        .filter(row=>row.payment_source==='sbp');
-      rows.push(...await upsertCurrentPaymentAttempts(this.repository, this.videos, rub,'photoUnlock.click'));
     }
     return (await prepareRenderablePaymentRows(this.repository, this.starsClient, rows,'photoUnlock.click')).map(buildPaymentOption);
   }
@@ -1990,7 +1975,7 @@ base={
       }
     }
 
-    const storedFeatureInvoices = await upsertCurrentPaymentAttempts(this.repository, this.videos, 
+    const storedFeatureInvoices = await upsertCurrentPaymentAttempts(this.repository,
       buildFeaturePaymentInputs({
         chat_id: chatId,
         scene_session_id: normalizeString(input.scene_session_id),
@@ -2412,7 +2397,7 @@ base={
       const back=this.videoToken(base,'commerce_back',{surface,back_step:photo?'root':'scene',root_text:root.text,root_entities:root.entities,
         root_markup:root.reply_markup,photo_token:featureKey==='photo_unlock'?base.payment_token??base.callback_data:null});
       await this.repository.upsertCallbackTokens([back]);
-      const opt=paymentOptions.find(option=>option.currency===(getMediaLanguage()==='en'?'XTR':'RUB'))??paymentOptions[0]!;
+      const opt=paymentOptions[0]!;
       ui={surface,step:'payment',actions:{back:back.token},products:[{feature_key:featureKey,sku:opt.sku??'',
         label_key:featureKey,title:opt.title,label:opt.title,description:opt.description,amount:opt.amount,
 original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPrices(paymentOptions),
@@ -2567,7 +2552,7 @@ if (sceneEntryRows.length) {
       callback_answer_text: "",
       selected_payment_source: effectivePaymentSource,
 subscription_offer_items: offerItems,
-subscription_invoice_tokens: invoiceTokens,
+subscription_invoice_tokens: readyRows.map(row=>row.token),
  token_rows: sceneEntryRows,
 token_rows_prepared: sceneEntryRows.length,
       text: base.panel_text,
@@ -2576,10 +2561,7 @@ token_rows_prepared: sceneEntryRows.length,
         base.target_message_id
         ?? base.inbound_message_id
         ?? null,
-      payment_source_toggle_tokens:
-        parseJsonObject(payload.payment_source_toggle_tokens) as
-          | Partial<Record<PaymentSource, string>>
-          | null,
+      payment_source_toggle_tokens: null,
       payment_ui: buildPaymentUiCopy(),
       reason: "subscription_payment_source_toggled",
     };
@@ -3320,7 +3302,7 @@ token_rows_prepared: sceneEntryRows.length,
         ab_test: abContext,
       }));
 
-    const upsertedRows = await upsertCurrentPaymentAttempts(this.repository, this.videos, 
+    const upsertedRows = await upsertCurrentPaymentAttempts(this.repository,
       invoiceInputs,
       "subscription",
     );

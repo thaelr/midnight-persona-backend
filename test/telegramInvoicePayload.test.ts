@@ -63,15 +63,11 @@ const plan = {
 };
 
 function assertShortPaymentTokens(rows: Array<{ payment_source: string; token: string }>): void {
-  const stars = rows.find((row) => row.payment_source === "stars");
-  const sbp = rows.find((row) => row.payment_source === "sbp");
-
+  assert.deepEqual(rows.map((row) => row.payment_source), ["stars"]);
+  const [stars] = rows;
   assert.ok(stars);
-  assert.ok(sbp);
   assert.match(stars.token, /^pay_[0-9a-f]{32}$/u);
-  assert.match(sbp.token, /^pay_[0-9a-f]{32}:sbp$/u);
   assert.ok(Buffer.byteLength(stars.token, "utf8") < 64);
-  assert.ok(Buffer.byteLength(sbp.token, "utf8") < 64);
 }
 
 function assertValidTelegramPayload(payload: string | null, internalToken: string): void {
@@ -122,7 +118,7 @@ test("scene unlock and subscription Stars rows use bounded hashed payloads", () 
   assertValidTelegramPayload(subscriptionStars.telegram_invoice_payload, subscriptionStars.token);
 }));
 
-test("feature Stars and SBP payment tokens are short, stable, and sku-sensitive", () => {
+test("feature Stars-only payment tokens are short, stable, and sku-sensitive", () => {
   const previousEnabled = config.SBP_ENABLED;
   config.SBP_ENABLED = true;
 
@@ -149,7 +145,7 @@ test("feature Stars and SBP payment tokens are short, stable, and sku-sensitive"
       plan: { ...input.plan, sku: "payment_action_feature_other" },
     });
 
-    assertShortPaymentTokens(first);
+    for (const rows of [first, second, otherSku]) assertShortPaymentTokens(rows);
     assert.deepEqual(second.map((row) => row.token), first.map((row) => row.token));
       assert.notDeepEqual(otherSku.map((row) => row.token), first.map((row) => row.token));
     });
@@ -158,7 +154,7 @@ test("feature Stars and SBP payment tokens are short, stable, and sku-sensitive"
   }
 });
 
-test("scene unlock Stars and SBP payment tokens are short, stable, and scene-sensitive", () => {
+test("scene unlock Stars-only payment tokens are short, stable, and scene-sensitive", () => {
   const previousEnabled = config.SBP_ENABLED;
   config.SBP_ENABLED = true;
 
@@ -177,7 +173,7 @@ test("scene unlock Stars and SBP payment tokens are short, stable, and scene-sen
       scene_session_id: "scene-other-" + "s".repeat(300),
     });
 
-    assertShortPaymentTokens(first);
+    for (const rows of [first, second, otherScene]) assertShortPaymentTokens(rows);
     assert.deepEqual(second.map((row) => row.token), first.map((row) => row.token));
       assert.notDeepEqual(otherScene.map((row) => row.token), first.map((row) => row.token));
     });

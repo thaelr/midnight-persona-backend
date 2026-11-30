@@ -1057,7 +1057,7 @@ test("subscription offer topology refreshes an existing offer message instead of
     ),
     [
       ["Send subscription offer message"],
-      ["Prepare finalize subscription offer input"],
+      ["Embedded subscription offer?"],
     ],
   );
 });
@@ -1103,7 +1103,7 @@ test("broadcast registers the campaign grant before sending a stable reward call
 });
 
 test("feature payment reveal builder preserves entities and adds only hint italic entity", async () => {
-  const result = await runWorkflowCodeNode("Build feature payment options reveal", {
+  const prepared = await runWorkflowCodeNode("Build feature payment options reveal", {
     chat_id: 101,
     target_message_id: 777,
     inbound_message_id: 777,
@@ -1120,18 +1120,19 @@ test("feature payment reveal builder preserves entities and adds only hint itali
     },
     payment_options: [
       {
-        source: "sbp",
+        source: "sbp", currency:"RUB", amount:80,
         checkout_url: "https://pay.example/sbp",
         button_text: "80 ₽ (СБП)",
       },
       {
-        source: "stars",
+        source: "stars", currency:"XTR", amount:50,
         checkout_url: "https://t.me/invoice",
         button_text: "⭐ 50",
       },
     ],
   });
 
+  const result=await runWorkflowCodeNode("Build video-only panel markup",prepared);
   assert.equal(result.text, "Original bold\n\n*Hint text");
   assert.deepEqual(result.entities, [
     { type: "bold", offset: 0, length: 8 },
@@ -1140,7 +1141,6 @@ test("feature payment reveal builder preserves entities and adds only hint itali
   assert.deepEqual(result.reply_markup, {
     inline_keyboard: [
       [
-        { text: "80 ₽ (СБП)", url: "https://pay.example/sbp" },
         { text: "⭐ 50", url: "https://t.me/invoice" },
       ],
       [{ text: "Other", callback_data: "btn_other" }],
@@ -1195,13 +1195,12 @@ test("subscription command and Media Commerce share localized tariff rendering",
     payment_source_toggle_tokens: { stars: "use_stars", sbp: "use_sbp" },
   };
 
-  await t.test("RU /subscription shows SBP prices, a Stars toggle and scene unlock without Back", async () => {
+  await t.test("RU /subscription shows the Stars price and scene action even with an old SBP selection", async () => {
     const prepared = await runWorkflowCodeNode("Build subscription offer message", base);
     const result = await runWorkflowCodeNode("Build video-only panel markup", prepared);
     const rows = (result.reply_markup as {inline_keyboard:Array<Array<Record<string, unknown>>>}).inline_keyboard;
     assert.deepEqual(rows, [
-      [{ text: "Midnight · 14 дней · 100 ₽", url: "https://pay.example/base-sbp", style: "primary" }],
-      [{ text: "Оплатить Stars", callback_data: "use_stars" }],
+      [{ text: "Midnight · 14 дней · 60 ⭐", url: "https://t.me/base-stars" }],
       [{ text: "Текущая сцена", callback_data: "scene_token" }],
     ]);
   });
@@ -1210,13 +1209,13 @@ test("subscription command and Media Commerce share localized tariff rendering",
     const result = await runWorkflowCodeNode("Build video-only panel markup", {
       ...base,
       source: "commerce_subscriptions",
+      commerce_ui:{...commerce_ui,actions:{back:"returned_offer"}},
     });
     const rows = (result.reply_markup as {inline_keyboard:Array<Array<Record<string, unknown>>>}).inline_keyboard;
-    assert.deepEqual(rows.slice(0, 2), [
-      [{ text: "Midnight · 14 дней · 100 ₽", url: "https://pay.example/base-sbp", style: "primary" }],
-      [{ text: "Оплатить Stars", callback_data: "use_stars" }],
+    assert.deepEqual(rows.slice(0,-1), [
+      [{ text: "Midnight · 14 дней · 60 ⭐", url: "https://t.me/base-stars" }],
     ]);
-    assert.deepEqual(rows.at(-1), [{ text: "← Назад", callback_data: "scene_token" }]);
+    assert.deepEqual(rows.at(-1), [{ text: "← Назад", callback_data: "returned_offer" }]);
     assert.equal(rows.some(row => row.some(button => button.text === "Текущая сцена")), false);
   });
 
@@ -1240,11 +1239,10 @@ test("subscription command and Media Commerce share localized tariff rendering",
       subscription_change: "upgrade",
       subscription_days: 30,
       payment_options: [{
-        source: "sbp",
+        source: "stars",
         amount: 150,
-        original_amount: 300,
-        currency: "RUB",
-        checkout_url: "https://pay.example/upgrade-sbp",
+        currency: "XTR",
+        checkout_url: "https://t.me/upgrade-stars",
       }],
     };
     const withoutPromo = await runWorkflowCodeNode("Build video-only panel markup", {
@@ -1252,7 +1250,7 @@ test("subscription command and Media Commerce share localized tariff rendering",
       subscription_offer_items: [...offers, upgrade],
     });
     const plainRows = (withoutPromo.reply_markup as {inline_keyboard:Array<Array<Record<string, unknown>>>}).inline_keyboard;
-    assert.equal(plainRows[1]?.[0]?.text, "Апгрейд до Midnight+ · видеобезлимит · 150 ₽");
+    assert.equal(plainRows[1]?.[0]?.text, "Апгрейд до Midnight+ · видеобезлимит · 150 ⭐");
     assert.equal(String(plainRows[1]?.[0]?.text).includes("→"), false);
 
     const withPromo = await runWorkflowCodeNode("Build video-only panel markup", {
@@ -1260,11 +1258,11 @@ test("subscription command and Media Commerce share localized tariff rendering",
       subscription_offer_items: [...offers, {
         ...upgrade,
         promo_key: "upgrade_promo",
-        payment_options: upgrade.payment_options.map(option => ({...option, promo_key: "upgrade_promo"})),
+        payment_options: upgrade.payment_options.map(option => ({...option, original_amount:300, promo_key: "upgrade_promo"})),
       }],
     });
     const promoRows = (withPromo.reply_markup as {inline_keyboard:Array<Array<Record<string, unknown>>>}).inline_keyboard;
-    assert.equal(promoRows[1]?.[0]?.text, "Апгрейд до Midnight+ · видеобезлимит · 3̶0̶0̶→150 ₽");
+    assert.equal(promoRows[1]?.[0]?.text, "Апгрейд до Midnight+ · видеобезлимит · 3̶0̶0̶ ⭐ → 150 ⭐");
     assert.equal(promoRows[1]?.[0]?.style, "primary");
   });
 });
@@ -1281,7 +1279,8 @@ test("payment UI reveal topology answers callback and edits text or caption", as
   assert.equal(answerNode?.type, "n8n-nodes-base.httpRequest");
   assert.match(String(answerNode?.parameters?.url ?? ""), /answerCallbackQuery/u);
   assert.equal(buildNode?.type, "n8n-nodes-base.code");
-  assert.match(String(buildNode?.parameters?.jsCode ?? ""), /current_reply_markup/u);
+  const canonical=nodes.find(entry=>entry.name==="Build video-only panel markup");
+  assert.match(String(canonical?.parameters?.jsCode??""),/current_reply_markup/u);
   assert.match(String(buildNode?.parameters?.jsCode ?? ""), /feature_payment_hint_text/u);
   assert.doesNotMatch(String(buildNode?.parameters?.jsCode ?? ""), /<i>|parse_mode/u);
   assert.equal(routeNode?.type, "n8n-nodes-base.switch");
@@ -1431,8 +1430,8 @@ test("commerce workflow does not branch on ab variants", async () => {
   const raw = await loadWorkflowRaw();
 
   assert.doesNotMatch(raw, /ab_test\.variant/u);
-  assert.doesNotMatch(raw, /variant\s*={2,3}/u);
-  assert.doesNotMatch(raw, /variant\s*!={1,2}/u);
+  assert.doesNotMatch(raw, /\bvariant\s*={2,3}/u);
+  assert.doesNotMatch(raw, /\bvariant\s*!={1,2}/u);
   assert.doesNotMatch(raw, /EXP_[A-Z0-9_]+_JSON/u);
 });
 

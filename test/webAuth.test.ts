@@ -14,10 +14,10 @@ test("web auth verifies the bearer only with the fixed Supabase Auth endpoint", 
     assert.equal(url, "https://project.supabase.co/auth/v1/user");
     assert.deepEqual(init.headers, { Authorization: "Bearer signed.token.value", apikey: "publishable-test" });
     assert.equal(init.redirect, "error");
-    return response({ id, is_anonymous: false, app_metadata: { provider: "google" }, user_metadata: { full_name: "Test User", locale: "ru-RU", user_id: "u9999999" } });
+    return response({ id, is_anonymous: false, app_metadata: { provider: "google" }, identities: [{provider:'google',user_id:id}], user_metadata: { full_name: "Test User", locale: "ru-RU", user_id: "u9999999" } });
   }));
   assert.deepEqual(await verifier.verify("Bearer signed.token.value"), {
-    auth_user_id: id, is_anonymous: false, display_name: "Test User", locale: "ru-RU",
+    auth_user_id: id, is_anonymous: false, auth_methods:['google'], display_name: "Test User", locale: "ru-RU",
   });
 });
 
@@ -26,12 +26,13 @@ test("web auth accepts verified anonymous users and does not infer an identity f
     id, is_anonymous: true, user_metadata: { provider: "google", locale: "ru" },
   })));
   assert.deepEqual(await verifier.verify("Bearer token"), {
-    auth_user_id: id, is_anonymous: true, display_name: null, locale: null,
+    auth_user_id: id, is_anonymous: true, auth_methods:[], display_name: null, locale: null,
   });
   const forged = new SupabaseAuthVerifier("https://project.supabase.co", "key", mockFetch(async () => response({
     id, is_anonymous: false, app_metadata: { provider: "email" }, user_metadata: { provider: "google", is_anonymous: true },
   })));
   await assert.rejects(forged.verify("Bearer token"), (error: unknown) => error instanceof WebAuthError && error.statusCode === 403);
+  assert.deepEqual((await telegramAuth({id,is_anonymous:true,identities:null,user_metadata:null}).verify('Bearer token')).auth_methods,[]);
 });
 
 test("web auth fails closed for missing, expired, malformed and unavailable authentication", async () => {
@@ -82,6 +83,8 @@ test('Telegram rejects forged metadata, mismatched issuer/user/provider and ambi
   await assert.rejects(telegramAuth(wrongIssuer).verify('Bearer session'), { code: 'invalid_telegram_identity' });
   const wrongUser = telegramUser(); wrongUser.identities[0]!.user_id = '22222222-2222-4222-8222-222222222222';
   await assert.rejects(telegramAuth(wrongUser).verify('Bearer session'), { code: 'invalid_telegram_identity' });
+  const noOwner=telegramUser();
+  await assert.rejects(telegramAuth({...noOwner,identities:noOwner.identities.map(({user_id,...rest})=>rest)}).verify('Bearer session'),{code:'invalid_telegram_identity'});
   await assert.rejects(telegramAuth(telegramUser(), 'custom:other-provider').verify('Bearer session'), { code: 'auth_provider_not_supported' });
   await assert.rejects(telegramAuth(telegramUser(), '').verify('Bearer session'), { code: 'auth_provider_not_supported' });
   const ambiguous = telegramUser(); ambiguous.identities.push(telegramUser({ id: 123456789 }).identities[0]!);
@@ -92,5 +95,27 @@ test('Telegram missing claim passthrough is recoverable and invalid numeric IDs 
   await assert.rejects(telegramAuth(telegramUser({})).verify('Bearer session'), { code: 'telegram_identity_unavailable' });
   for (const value of [0, -1, 1.5, 4503599627370496, '4503599627370496', Number.MAX_SAFE_INTEGER + 1, '00123', '1e8', '123abc', null, {}]) {
     await assert.rejects(telegramAuth(telegramUser({ id: value })).verify('Bearer session'), { code: 'invalid_telegram_identity' });
+  }
+});
+
+test('only confirmed current email and owned provider identities count as permanent methods', async () => {
+  const email = 'fixture@example.test';
+  const emailIdentity = {provider:'email', user_id:id, identity_data:{email}};
+  const google = {provider:'google', user_id:id, identity_data:{sub:'opaque-google-subject'}};
+  const body = {...telegramUser(), email, email_confirmed_at:'2026-11-30T12:00:00Z'};
+  const verify = (payload:unknown) => telegramAuth(payload).verify('Bearer test');
+  const methods = await verify({...body,identities:[emailIdentity,google,...body.identities]});
+  assert.deepEqual(methods.auth_methods,['email','google','telegram']);
+  assert.equal(methods.verified_telegram_id,'987654321');
+  assert.deepEqual((await verify({...body,is_anonymous:true})).auth_methods,[]);
+  assert.deepEqual((await verify({...body,app_metadata:{provider:'email'},identities:[emailIdentity]})).auth_methods,['email']);
+  for (const invalid of [
+    {identities:[]}, {identities:[{...emailIdentity,user_id:undefined}]},
+    {identities:[{...emailIdentity,identity_data:{email:'pending@example.test'}}]},
+    {identities:[emailIdentity],email_confirmed_at:null}, {identities:[emailIdentity],email_confirmed_at:'invalid'},
+    {identities:[{...google,user_id:'22222222-2222-4222-8222-222222222222'}]},
+    {identities:[],app_metadata:{provider:'google',providers:['google','email']},user_metadata:{email_verified:true,providers:['google']}},
+  ]) {
+    await assert.rejects(verify({...body,app_metadata:{provider:'email'},...invalid}),{code:'auth_provider_not_supported'});
   }
 });

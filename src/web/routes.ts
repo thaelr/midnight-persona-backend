@@ -10,7 +10,7 @@ export type WebRoutesOptions = {
   repository: WebRepositoryContract;
   localization: Pick<
     LocalizationService,
-    "getNamespace" | "getEnabledLanguages" | "isEnabledLanguage"
+    "getNamespace" | "getExactNamespace" | "getEnabledLanguages" | "isEnabledLanguage"
   >;
 };
 
@@ -77,14 +77,14 @@ export function registerWebRoutes(app: FastifyInstance, options: WebRoutesOption
       const identity = await options.authenticator.verify(request.headers.authorization);
       identities.set(request, identity);
       if (request.routeOptions.url !== "/web/auth/bootstrap") {
-        const userId = await repository.resolveIdentity(identity.auth_user_id);
+        const userId = await repository.resolveIdentity(identity.auth_user_id,identity.verified_telegram_id);
         if (!userId) throw new WebError(409, "bootstrap_required");
         users.set(request, userId);
       }
     });
     scope.setErrorHandler((error, request, reply) => {
       if (error instanceof WebError || error instanceof WebAuthError) {
-        return reply.status(error.statusCode).send({ error: error.code });
+        return reply.status(error.statusCode).send({ error: error.code, ...(error instanceof WebError && error.details ? {details:error.details} : {}) });
       }
       if (error instanceof z.ZodError) {
         return reply.status(400).send({ error: "invalid_request", issues: error.issues.map(({ path, message }) => ({ path, message })) });
@@ -112,10 +112,9 @@ export function registerWebRoutes(app: FastifyInstance, options: WebRoutesOption
         || !await options.localization.isEnabledLanguage(params.locale)) {
         throw new WebError(404, "localization_not_found");
       }
-      const dictionary = await options.localization.getNamespace(
-        params.locale,
-        params.namespace,
-      );
+      const dictionary = params.namespace === "telegram"
+        ? await options.localization.getNamespace(params.locale, params.namespace)
+        : (await options.localization.getExactNamespace(params.locale, params.namespace)) ?? {};
       return {
         locale: params.locale,
         namespace: params.namespace,
@@ -127,22 +126,22 @@ export function registerWebRoutes(app: FastifyInstance, options: WebRoutesOption
       z.object({}).strict().parse(request.body ?? {});
       return repository.bootstrap(identities.get(request)!);
     });
-    scope.get("/web/me", async (request) => repository.getMe(user(request)));
+    scope.get("/web/me", async (request) => repository.getMe(user(request),identities.get(request)));
     scope.patch("/web/me", async (request) => {
       const patch = z.object({ display_name: z.string().trim().min(1).max(120).optional(), profile_text: z.string().trim().max(2000).optional(), language: localeParam.optional() })
         .strict().refine((value) => Object.keys(value).length > 0).parse(request.body);
       if (patch.language && !await options.localization.isEnabledLanguage(patch.language)) {
         throw new WebError(400, "unsupported_language");
       }
-      return repository.updateMe(user(request), patch);
+      return repository.updateMe(user(request), patch, identities.get(request));
     });
     scope.post("/web/me/confirm-age", async (request) => {
       z.object({ confirmed: z.literal(true) }).strict().parse(request.body);
-      return repository.confirmAge(user(request));
+      return repository.confirmAge(user(request), identities.get(request));
     });
     scope.post("/web/me/accept-terms", async (request) => {
       z.object({ accepted: z.literal(true) }).strict().parse(request.body);
-      return repository.acceptTerms(user(request));
+      return repository.acceptTerms(user(request), identities.get(request));
     });
     scope.get("/web/characters", async (request) => ({ characters: await repository.listCharacters(user(request)) }));
     scope.get("/web/characters/:character_i", async (request) => {
@@ -162,7 +161,7 @@ export function registerWebRoutes(app: FastifyInstance, options: WebRoutesOption
     scope.post("/web/chats/:chat_code/reset", async (request, reply) => {
       const params = codeParams.parse(request.params);
       const input = z.object({ client_message_id: clientId, scene_mode: sceneMode.optional() }).strict().parse(request.body);
-      const operation = await repository.enqueue(await consent(request), params.chat_code, "reset", input.client_message_id, undefined, input.scene_mode);
+      const operation = await repository.enqueue(await consent(request), params.chat_code, "reset", input.client_message_id, undefined, input.scene_mode,identities.get(request));
       return reply.status(202).send(operation);
     });
     scope.get("/web/chats/:chat_code/messages", async (request) => {
@@ -173,7 +172,7 @@ export function registerWebRoutes(app: FastifyInstance, options: WebRoutesOption
     scope.post("/web/chats/:chat_code/messages", { bodyLimit: 32_768 }, async (request, reply) => {
       const params = codeParams.parse(request.params);
       const input = z.object({ client_message_id: clientId, text: z.string().trim().min(1).max(4000) }).strict().parse(request.body);
-      const operation = await repository.enqueue(await consent(request), params.chat_code, "message", input.client_message_id, input.text);
+      const operation = await repository.enqueue(await consent(request), params.chat_code, "message", input.client_message_id, input.text,undefined,identities.get(request));
       return reply.status(202).send(operation);
     });
     scope.get("/web/chats/:chat_code/events", async (request) => {

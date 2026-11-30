@@ -155,6 +155,7 @@ export type CommerceProduct = {
   gift_available?: boolean;
 label_key:string; label?:string; amount:number; original_amount?:number|null; currency:'XTR'|'RUB'; callback_data?:string; title:string; description:string;};
 export type CommerceUi = {
+  web_continuation?:{url:string;button_text:string;text:string};
   surface:CommerceSurface; step:'root'|'scene'|'video'|'payment'; products:CommerceProduct[]; actions:{video?:string;scene?:string;subscriptions?:string;back?:string;bonus_scene?:string;bonus_photo?:string};
   payment_options?:MediaPaymentOption[];
   payment_origin_step?:'scene'|'video';

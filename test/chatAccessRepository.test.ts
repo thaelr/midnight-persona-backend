@@ -58,7 +58,7 @@ function withDailyUsage(query: ConstructorParameters<typeof ChatAccessRepository
   return Object.assign(query, {
     unsafe: async (statement: string, values: unknown[]) => {
       assert.match(statement, /app_private\.message_admissions/u);
-      assert.match(statement, /WHERE user_id=\$1/u);
+      assert.match(statement, /WHERE COALESCE\(quota_owner_user_id,user_id\)=\$1/u);
       assert.doesNotMatch(statement, /chat_turns/u);
       assert.equal(values[0], 'u00000ab');
       assert.equal(values[1], 'Europe/Moscow');

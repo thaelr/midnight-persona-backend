@@ -25,6 +25,7 @@ export async function run({db,accounts,decisions,providers,o,m}){
  await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1}' WHERE user_id=${o.userId}`;
  const [identity]=await db`SELECT external_id FROM public.user_identities WHERE user_id=${o.userId} AND provider='supabase'`;
  const authId=identity.external_id,expires=Math.floor(Date.now()/1000)+3600;
+ const foreignAuthId=randomUUID(),foreignToken='fixture-reader-'+randomUUID();
  const token=['eyJhbGciOiJIUzI1NiJ9',Buffer.from(JSON.stringify({sub:authId,exp:expires})).toString('base64url'),'fixture'].join('.');
  let origin;
  const signed=new Map(),requests=[];
@@ -37,7 +38,11 @@ export async function run({db,accounts,decisions,providers,o,m}){
  const commerce=new WebCommerceService(new WebCommerceRepository(db,videos),providers,decisions,accounts);
  const localizationService=new LocalizationService(new LocalizationRepository(db),{characterGalleryOrder:[],characterVoteUrl:''});
  const app=buildApp({logger:false,localizationService,web:{repository:accounts,commerce,features:new WebFeaturesRepository(accounts,db),authenticator:{
-  async verify(header){if(header!=='Bearer '+token)throw new WebError(401,'unauthorized');return {auth_user_id:authId,is_anonymous:false,display_name:'Video fixture',locale:'en'};}
+  async verify(header){
+   const id=header==='Bearer '+token?authId:header==='Bearer '+foreignToken?foreignAuthId:null;
+   if(!id)throw new WebError(401,'unauthorized');
+   return {auth_user_id:id,is_anonymous:false,display_name:'Video fixture',locale:'en'};
+  }
  }}});
  app.addHook('onResponse',async(req,reply)=>{
   if(req.url.includes('/web/')&&req.method==='POST'&&req.url.endsWith('/video'))requests.push({status:reply.statusCode,body:req.body});
@@ -79,6 +84,9 @@ export async function run({db,accounts,decisions,providers,o,m}){
    await expect.poll(()=>clip.evaluate(el=>el.currentTime),{timeout:6000}).toBeGreaterThan(0);
    return clip;
   };
+  const photo=panel.locator('[data-photo-id="'+m.id+'"] img');
+  await expect(photo).toBeVisible();
+  await expect.poll(()=>photo.evaluate(el=>el.naturalWidth)).toBeGreaterThan(0);
   const post=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/video'));
   await animate.click({timeout:15000});
   const accepted=await post;assert.equal(accepted.status(),202);
@@ -88,15 +96,39 @@ export async function run({db,accounts,decisions,providers,o,m}){
   await play('blue');await prev.click();await animate.click();
   await play('green');await page.reload();
   await play('green');await prev.click();await prev.click();
-  await play('blue');
-  const ledger=await db`SELECT delivery_id,video_id,photo_message_id::text AS panel,status,attempts FROM app_private.video_deliveries WHERE user_id=${o.userId} ORDER BY created_at,delivery_id`;
+  const lastClip=await play('blue'),lastUrl=await lastClip.getAttribute('src');
+  await page.close();
+  const headers={Authorization:'Bearer '+foreignToken};
+  const other=await context.request.post(origin+'/web/auth/bootstrap',{headers,data:{}});
+  assert.equal(other.status(),200);assert.notEqual((await other.json()).user_id,o.userId);
+  const language=await context.request.patch(origin+'/web/me',{headers,data:{language:'en'}});
+  assert.equal(language.status(),200);
+  for(const suffix of ['confirm-age','accept-terms']){
+   const response=await context.request.post(origin+'/web/me/'+suffix,{headers,data:suffix==='confirm-age'?{confirmed:true}:{accepted:true}});
+   assert.equal(response.status(),200);
+  }
+  const access=origin+first.access_path;
+  const before=signed.size;
+  const denied=await context.request.get(access,{headers});
+  assert.equal(denied.status(),404);assert.equal((await denied.json()).error,'video_delivery_not_found');
+  const unsigned=await context.request.get(access);
+  assert.equal(unsigned.status(),401);
+  assert.equal(signed.size,before,'Foreign and unauthenticated reads must not reach the signer');
+  const renewal=await context.request.get(access,{headers:{Authorization:'Bearer '+token}});
+  assert.equal(renewal.status(),200);
+  const fresh=await renewal.json();
+  assert.equal(fresh.delivery_id,first.delivery_id);assert.notEqual(fresh.video_url,lastUrl);
+  assert.equal(new URL(fresh.video_url).origin,origin);assert.equal(signed.size,before+1);
+  const binary=await context.request.get(fresh.video_url);assert.equal(binary.status(),200);assert.equal(binary.headers()['content-type'],'video/webm');
+  const ledger=await db`SELECT delivery_id,video_id,photo_message_id::text AS panel,scene_session_id,requested_photo_uuid,source_photo_uuid,status,attempts FROM app_private.video_deliveries WHERE user_id=${o.userId} ORDER BY created_at,delivery_id`;
   assert.deepEqual(ledger.map(d=>[d.video_id,d.panel,d.status,d.attempts]),[[m.vid,String(m.panel),'delivered',1],[second,String(m.panel),'delivered',1]]);
+  assert.deepEqual(ledger.map(d=>[d.scene_session_id,d.requested_photo_uuid,d.source_photo_uuid]),[[o.scene,m.id,m.id],[o.scene,m.id,paired]]);
   const [balances]=await db`SELECT entitlements_jsonb FROM public.users WHERE user_id=${o.userId}`;
   const [checkout]=await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`;
   assert.equal(balances.entitlements_jsonb.free_video_passes,0);assert.equal(checkout.n,0);
   assert.equal(requests.length,3);assert.deepEqual(requests[0].body,requests[1].body);
   if(process.env.MP_VIDEO_BROWSER_EVIDENCE){
-   await writeFile(process.env.MP_VIDEO_BROWSER_EVIDENCE,JSON.stringify({transport:'Chromium -> loopback HTTP Gateway -> PostgreSQL',fixtures:['authenticated local session','Storage signer and two WebM clips'],chat_code:o.code,delivery_rows:[...ledger],verified_playback:['blue','green','green after reload','blue after reload'],grant_balance:balances.entitlements_jsonb.free_video_passes,checkouts:checkout.n,request_statuses:requests.map(r=>r.status)},null,2));
+   await writeFile(process.env.MP_VIDEO_BROWSER_EVIDENCE,JSON.stringify({transport:'Chromium -> loopback HTTP Gateway -> PostgreSQL',fixtures:['authenticated local session','Storage signer and two WebM clips'],chat_code:o.code,photo_decoded:true,access_status:{foreign:denied.status(),no_session:unsigned.status(),owner_refresh:renewal.status(),renewed_clip:binary.status()},foreign_signer_calls:0,owner_refresh_signer_calls:1,delivery_rows:[...ledger],verified_playback:['blue','green','green after reload','blue after reload'],grant_balance:balances.entitlements_jsonb.free_video_passes,checkouts:checkout.n,request_statuses:requests.map(r=>r.status)},null,2));
   }
  }finally{
   config.MEDIA_STORAGE_BASE_URL=oldBase;

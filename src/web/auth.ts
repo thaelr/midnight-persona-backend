@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { WebIdentity } from "./types.js";
+import type { AuthMethod, WebIdentity } from "./types.js";
 export type { WebIdentity } from "./types.js";
 
 export interface WebAuthenticator {
@@ -13,7 +13,9 @@ export class WebAuthError extends Error {
 }
 const userSchema = z.object({
   id: z.string().uuid(),
-  is_anonymous: z.boolean().optional(),
+  is_anonymous: z.boolean(),
+  email: z.string().nullable().optional(),
+  email_confirmed_at: z.string().nullable().optional(),
   app_metadata: z.object({
     provider: z.string().optional(),
     providers: z.array(z.string()).optional(),
@@ -21,8 +23,8 @@ const userSchema = z.object({
   identities: z.array(z.object({
     provider: z.string(), user_id: z.string().uuid().optional(),
     identity_data: z.record(z.unknown()).optional(),
-  }).passthrough()).max(100).optional(),
-  user_metadata: z.record(z.unknown()).optional(),
+  }).passthrough()).max(100).nullish(),
+  user_metadata: z.record(z.unknown()).nullish(),
 }).passthrough();
 
 function optionalText(value: unknown, length: number): string | null {
@@ -43,7 +45,7 @@ function telegramIdentity(user: z.infer<typeof userSchema>, provider: string): s
     return undefined;
   }
   const ids = matches.map(identity => {
-    if (identity.user_id !== undefined && identity.user_id !== user.id) throw new WebAuthError(403, 'invalid_telegram_identity');
+    if (identity.user_id !== user.id) throw new WebAuthError(403, 'invalid_telegram_identity');
     const data = identity.identity_data;
     if (!data || data.iss !== 'https://oauth.telegram.org') throw new WebAuthError(403, 'invalid_telegram_identity');
     const claims = data.custom_claims;
@@ -104,15 +106,25 @@ export class SupabaseAuthVerifier implements WebAuthenticator {
     const parsed = userSchema.safeParse(data);
     if (!parsed.success) throw new WebAuthError(503, "auth_unavailable");
     const user = parsed.data;
-    const anonymous = user.is_anonymous === true;
-    const telegramId = telegramIdentity(user, this.telegramProvider);
-    const google = user.app_metadata?.provider === "google"
-      || user.app_metadata?.providers?.includes("google")
-      || user.identities?.some((identity) => identity.provider === "google");
-    if (!anonymous && !google && !telegramId) throw new WebAuthError(403, "auth_provider_not_supported");
+    const anonymous = user.is_anonymous;
+    const telegramId = anonymous ? undefined : telegramIdentity(user, this.telegramProvider);
+    const owned = (user.identities ?? []).filter(identity => identity.user_id === user.id);
+    const google = !anonymous && owned.some(identity => identity.provider === "google");
+    const email = user.email?.trim().toLowerCase();
+    const emailConfirmed = !anonymous && email && user.email_confirmed_at
+      && Number.isFinite(Date.parse(user.email_confirmed_at))
+      && owned.some(identity => identity.provider === "email"
+        && typeof identity.identity_data?.email === 'string'
+        && identity.identity_data.email.trim().toLowerCase() === email);
+    const methods: AuthMethod[] = [];
+    if (emailConfirmed) methods.push('email');
+    if (google) methods.push('google');
+    if (telegramId) methods.push('telegram');
+    if (!anonymous && !methods.length) throw new WebAuthError(403, "auth_provider_not_supported");
     return {
       auth_user_id: user.id,
       is_anonymous: anonymous,
+      auth_methods: methods,
       display_name: optionalText(user.user_metadata?.full_name ?? user.user_metadata?.name, 120),
       locale: google ? optionalText(user.user_metadata?.locale, 40) : null,
       ...(telegramId ? { verified_telegram_id: telegramId } : {}),

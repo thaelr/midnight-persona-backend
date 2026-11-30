@@ -23,7 +23,7 @@ export function registerWebCommerceRoutes(app:FastifyInstance,options:WebCommerc
   scope.addHook('onRequest',async(request,reply)=>{
    reply.header('Cache-Control','no-store');reply.header('Vary','Authorization');
    const identity=await options.authenticator.verify(request.headers.authorization);
-   const id=await options.repository.resolveIdentity(identity.auth_user_id);if(!id)throw new WebError(409,'bootstrap_required');users.set(request,id);
+   const id=await options.repository.resolveIdentity(identity.auth_user_id,identity.verified_telegram_id);if(!id)throw new WebError(409,'bootstrap_required');users.set(request,id);
   });
   scope.get('/web/commerce/catalog',async request=>{const q=z.object({chat_code:chatCode.optional()}).strict().parse(request.query);return options.commerce.catalog(user(request),q.chat_code);});
   scope.get('/web/commerce/entitlements',async request=>options.commerce.entitlements(user(request)));

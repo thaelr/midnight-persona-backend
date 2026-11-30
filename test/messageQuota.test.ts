@@ -2,9 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
-import { admitMessage, loadDailyMessageUsage } from '../src/modules/access/messageQuota.js';
+import { admitMessage, loadDailyMessageUsage, webMessageQuota } from '../src/modules/access/messageQuota.js';
 
 const url = process.env.TEST_DATABASE_URL;
+
+test('registration is offered only if it can increase the remaining free Web quota',()=>{
+  const guest={auth_user_id:randomUUID(),is_anonymous:true,display_name:null,locale:null};
+  assert.deepEqual(webMessageQuota(guest,10,{messages:10}),{used:10,limit:10,registered_limit:10,registration_available:false});
+  assert.deepEqual(webMessageQuota(guest,21,{messages:10,registered_messages:20}),
+    {used:21,limit:10,registered_limit:20,registration_available:false});
+});
 
 test('daily message admission is shared, durable and atomic across channels', { skip: !url }, async () => {
   const target = new URL(url!);
