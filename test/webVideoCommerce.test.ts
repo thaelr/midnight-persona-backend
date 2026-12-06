@@ -80,15 +80,18 @@ test('free feature redemption accepts no fictitious payment provider and otherwi
  await assert.rejects(f.checkout('u0000001',{...input,client_message_id:'paid'}),e=>e instanceof WebError&&e.code==='payment_required');
 });
 
-test('Web semantic translations use real plan duration and cannot be overridden by inherited Russian SKU copy',async()=>{
+test('Web semantic translations use real plan duration and ignore inherited commerce SKU copy',async()=>{
  const f=fixture();
- const copy={product_types:{full:{title:'Full · {days} days',description:'Base benefits and video'}},products:{full:{title:'Русский SKU',description:'Русское описание'}}};
- const localization={getNamespace:async()=>copy,getExactNamespace:async()=>({product_types:copy.product_types}),getPaymentMethods:async()=>['test'],getTelegramCopy:async()=>({})} as any;
+ const copy={product_types:{full:{title:'Midnight+ · {days} days',description:'Unlimited messages, photos and videos with all girls'},video_unlock:{title:'One video'}},products:{full:{title:'Русский SKU',description:'Русское описание'}}};
+ const localization={getNamespace:async()=>copy,getExactNamespace:async()=>({products:{full:{title:'Specific Full',description:'Specific English plan'}}}),getPaymentMethods:async()=>['test'],getTelegramCopy:async()=>({})} as any;
  const service=new WebCommerceService(f.repo as unknown as WebCommerceRepository,f.service.providers,f.service.decisions,f.service.accounts,localization);
- const product=(await service.catalog('u0000001',context.chat_code)).products.find(item=>item.sku==='full');
- assert.equal(product?.title,'Full · 30 days');assert.equal(product?.price?.amount,'850');assert.equal(product?.sku,'full');
- localization.getExactNamespace=async()=>({products:{full:{title:'Specific Full',description:'Specific English plan'}}});
- assert.equal((await service.catalog('u0000001',context.chat_code)).products.find(item=>item.sku==='full')?.title,'Specific Full');
+ const catalog=await service.catalog('u0000001',context.chat_code);
+ const product=catalog.products.find(item=>item.sku==='full');
+ assert.equal(product?.title,'Midnight+ · 30 days');assert.equal(product?.description,'Unlimited messages, photos and videos with all girls');
+ assert.equal(product?.price?.amount,'850');assert.equal(product?.sku,'full');
+ const video=catalog.products.find(item=>item.sku==='video');
+ assert.equal(video?.title,'One video');
+ assert.equal(video?.description,'','A Web product without a description must not fall back to older copy');
 });
 test('VideoPass and its upgrade use changed semantic copy even when an older SKU translation exists',async()=>{
  const f=fixture();

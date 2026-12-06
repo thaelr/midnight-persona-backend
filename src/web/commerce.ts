@@ -47,20 +47,20 @@ export class WebCommerceService {
   const plans=await this.decisions.webProductPlans(chatId);
   if(!this.localization)return plans;
   const profile=await this.accounts.getMe(userId);
-  const dictionary=await this.localization.getNamespace(profile.language,'commerce');
-  // Keep global/Telegram fallback unchanged, while an inherited Russian SKU
-  // entry must not override a supplied English semantic product translation.
-  const exact=this.localization.getExactNamespace?await this.localization.getExactNamespace(profile.language,'commerce'):dictionary;
-  const products=exact?.products&&typeof exact.products==='object'&&!Array.isArray(exact.products)?exact.products as Record<string,unknown>:{};
+  // Web catalogue copy is owned by the web namespace. Commerce product copy stays
+  // untouched for Telegram and must not override these Web names or descriptions.
+  const dictionary=await this.localization.getNamespace(profile.language,'web');
   const productTypes=dictionary.product_types&&typeof dictionary.product_types==='object'&&!Array.isArray(dictionary.product_types)?dictionary.product_types as Record<string,unknown>:{};
   return plans.map(plan=>{
    const variant=plan.purchase_variant==='scene_unlock_upgrade';
    const semantic=variant ? productTypes.scene_unlock_upgrade : productTypes[plan.kind==='subscription'?(plan.subscription_tier??'base'):plan.kind==='photo'?'photo':plan.feature_key??''];
-   const specific=products[plan.sku];
    const object=(value:unknown):Record<string,unknown>=>value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};
-   const copy=plan.feature_key==='video_pass'||plan.feature_key==='scene_unlock' ? object(semantic) : {...object(semantic),...object(specific)};
+   const copy=object(semantic);
    const localized=(value:unknown,fallback:string)=>typeof value==='string'&&value.trim()?value.replaceAll('{days}',String(plan.duration_days??plan.subscription_days??'')):fallback;
-   return {...plan,title:localized(copy.title,plan.title),description:localized(copy.description,plan.description)};
+   // A product with a Web semantic entry owns its description. A missing description
+   // is intentional and must not fall back to the older commerce/SKU text.
+   const hasSemantic=Object.keys(copy).length>0;
+   return {...plan,title:localized(copy.title,plan.title),description:hasSemantic?localized(copy.description,''):plan.description};
   });
  }
  private async consent(userId:string){const p=await this.accounts.getMe(userId);if(!p.age_confirmed_at||!p.terms_accepted_at)throw new WebError(403,'consent_required');}
