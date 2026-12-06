@@ -10,6 +10,7 @@ export type WebFeaturesOptions = {
   authenticator: WebAuthenticator; repository: WebRepositoryContract;
   features: WebFeaturesRepositoryContract; telegramClientId: string;
   telegramVerifier: TelegramProofVerifier;
+  recheckRegistration?: boolean;
 };
 
 export function registerWebFeatures(app: FastifyInstance, options: WebFeaturesOptions): void {
@@ -75,7 +76,9 @@ export function registerWebFeatures(app: FastifyInstance, options: WebFeaturesOp
       const { userId, identity } = current(request); const hash = linkHash(challenge);
       const bound = await options.features.telegramChallenge(userId, identity.auth_user_id, hash);
       const telegramId = await options.telegramVerifier.verify(id_token, challenge);
-      return options.features.completeTelegramLink(bound.user_id, identity.auth_user_id, hash, telegramId, linkHash(id_token));
+      const linked = await options.features.completeTelegramLink(bound.user_id, identity.auth_user_id, hash, telegramId, linkHash(id_token));
+      if (options.recheckRegistration) await options.repository.bootstrap(identity);
+      return linked;
     });
   });
 }

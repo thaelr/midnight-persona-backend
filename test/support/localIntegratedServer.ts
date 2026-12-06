@@ -13,17 +13,19 @@ const database=process.env.TEST_DATABASE_URL;
 if(!database)throw new Error('TEST_DATABASE_URL required');
 const target=new URL(database);
 const handoff=process.env.LOCAL_FIXTURE_TELEGRAM_HANDOFF==='1';
-const g4=process.env.LOCAL_FIXTURE_COMMERCE==='1';
+const creditMode=process.env.LOCAL_FIXTURE_CREDITS;
+const credit=creditMode==='on'||creditMode==='off';
+const g4=process.env.LOCAL_FIXTURE_COMMERCE==='1'||credit;
 if(g4 && handoff)throw new Error('Select one local fixture mode');
-const allowedDatabases=g4?['/mp_v31_release_g4_commerce_test']:['/mp_v31_arch_native_product_test','/mp_v31_golden_acceptance_test',handoff?'/mp_v31_release_handoff_test':'/mp_v31_browser_test'];
+const allowedDatabases=credit?['/mp_v31_credit_gateway2_test']:g4?['/mp_v31_release_g4_commerce_test']:['/mp_v31_media_native_test','/mp_v31_credit_engine_test','/mp_v31_arch_native_product_test','/mp_v31_golden_acceptance_test',handoff?'/mp_v31_release_handoff_test':'/mp_v31_browser_test'];
 if(!['127.0.0.1','localhost'].includes(target.hostname)||!allowedDatabases.includes(target.pathname))throw new Error('Dedicated local browser database required');
 const publicOrigin='https://127.0.0.1:55472';
-const port=g4?55474:handoff?55471:55451;
+const port=credit||process.env.LOCAL_FIXTURE_EPHEMERAL_PORT==='1'?0:g4?55474:handoff?55471:55451;
 process.env.NODE_ENV='test';
 process.env.DATABASE_URL=database;
 process.env.INTERNAL_API_KEY='local-integrated-fixture-key';
 process.env.WEB_ENABLED='false';
-process.env.WEB_ALLOWED_ORIGINS=g4?'http://127.0.0.1:5176':handoff?publicOrigin:'http://127.0.0.1:5177';
+process.env.WEB_ALLOWED_ORIGINS=credit?'http://127.0.0.1:18240':g4?'http://127.0.0.1:5176':handoff?publicOrigin:'http://127.0.0.1:5177';
 if(handoff) process.env.WEB_PUBLIC_ORIGIN=publicOrigin;
 process.env.SBP_ENABLED='false';
 process.env.NOWPAYMENTS_ENABLED='false';
@@ -33,6 +35,13 @@ process.env.TG_BOT_TOKEN='local-fixture-no-external-telegram';
 process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{sku:'browser_base',title:'Fixture Base',description:'Neutral local plan',label:'Base',button_text:'Buy',amount_xtr:10,amount_rub:100,days:30}]);
 process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{sku:'browser_photo',title:'Fixture Photo',description:'Neutral local photo',label:'Photo',button_text:'Buy',amount_xtr:10,amount_rub:100}]);
 process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{sku:'browser_skip',feature_key:'fast_scene_skip',title:'Fixture Skip',description:'Neutral local action',label:'Skip',button_text:'Buy',amount_xtr:10,amount_rub:100}]);
+if(credit){
+ process.env.WEB_CREDITS_ENABLED=creditMode==='on'?'true':'false';
+ process.env.WEB_CREDIT_TOPUP_PROVIDERS='nowpayments';
+ process.env.WEB_CREDIT_USD_UNIT_MINOR='2';
+ process.env.WEB_CREDIT_TOPUP_MAX='10000';
+ process.env.WEB_CREDIT_BONUS_PERCENT='10';
+}
 installTestEnv();
 // Any accidentally reached external transport fails closed in this test process.
 const nativeFetch=globalThis.fetch;
@@ -44,7 +53,7 @@ globalThis.fetch=(input,init)=>{
 const [{sql},{WebRepository},{WebFeaturesRepository},{LocalizationService},{LocalizationRepository},{buildApp},{SupabaseAuthVerifier,WebAuthError},{WebCommerceService},{WebCommerceRepository},{PaymentProviderRegistry},{MediaCommerceDecisionService},{MediaCommerceRepository},{WebDeliveryWorker,createWebDeliveryTransport}]=await Promise.all([
  import('../../src/db.js'),import('../../src/modules/chats/webRepository.js'),import('../../src/web/featuresRepository.js'),import('../../src/localization.js'),import('../../src/localizationRepository.js'),import('../../src/server.js'),import('../../src/web/auth.js'),import('../../src/web/commerce.js'),import('../../src/modules/commerce/webPurchaseRepository.js'),import('../../src/payments/providers.js'),import('../../src/application/mediaCommerceDecision.js'),import('../../src/application/mediaCommerceRepository.js'),import('../../src/web/delivery.js'),
 ]);
-await sql`UPDATE public.characters SET name='Neutral character '||character_i::text,name_translations_json='{}',description='Neutral local fixture',description_translations_json='{"en":"Neutral local fixture","ru":"Нейтральная тестовая запись"}',gallery_photo_url=NULL,menu_photo_url=NULL,gallery_photo_urls_json='{}',menu_photo_urls_json='{}',scene_start_exposition_text='A neutral test room.',scene_start_greeting_text='Hello from the local fixture.',scene_start_exposition_translations_json='{"en":"A neutral test room.","ru":"Тестовая комната."}',scene_start_greeting_translations_json='{"en":"Hello from the local fixture.","ru":"Тестовое приветствие."}',fast_mode_scene_start_exposition_text='A neutral test room.',fast_mode_scene_start_greeting_text='Hello from the local fixture.',fast_mode_scene_start_exposition_translations_json='{"en":"A neutral test room.","ru":"Тестовая комната."}',fast_mode_scene_start_greeting_translations_json='{"en":"Hello from the local fixture.","ru":"Тестовое приветствие."}'`;
+if(!credit)await sql`UPDATE public.characters SET name='Neutral character '||character_i::text,name_translations_json='{}',description='Neutral local fixture',description_translations_json='{"en":"Neutral local fixture","ru":"Нейтральная тестовая запись"}',gallery_photo_url=NULL,menu_photo_url=NULL,gallery_photo_urls_json='{}',menu_photo_urls_json='{}',scene_start_exposition_text='A neutral test room.',scene_start_greeting_text='Hello from the local fixture.',scene_start_exposition_translations_json='{"en":"A neutral test room.","ru":"Тестовая комната."}',scene_start_greeting_translations_json='{"en":"Hello from the local fixture.","ru":"Тестовое приветствие."}',fast_mode_scene_start_exposition_text='A neutral test room.',fast_mode_scene_start_greeting_text='Hello from the local fixture.',fast_mode_scene_start_exposition_translations_json='{"en":"A neutral test room.","ru":"Тестовая комната."}',fast_mode_scene_start_greeting_translations_json='{"en":"Hello from the local fixture.","ru":"Тестовое приветствие."}'`;
 const repository=new WebRepository();
 const authId=process.env.LOCAL_FIXTURE_AUTH_ID??randomUUID();
 const telegramId=handoff?randomInt(5_000_000_000,9_000_000_000):null;
@@ -65,7 +74,7 @@ const telegramUser={id:authId,aud:'authenticated',role:'authenticated',is_anonym
   app_metadata:{provider:'custom:telegram',providers:['custom:telegram']},user_metadata:{},
   identities:[{provider:'custom:telegram',user_id:authId,identity_data:{iss:'https://oauth.telegram.org',sub:'local-opaque-subject',custom_claims:{id:telegramId}}}],
   created_at:'2026-01-01T00:00:00Z'};
-const authenticator: WebAuthenticator = checkQuota||handoff
+const authenticator: WebAuthenticator = checkQuota||handoff||credit
   ? new SupabaseAuthVerifier('https://mp-test.supabase.co', 'fixture-public-key', async (_url, init) => {
       const header = new Headers(init?.headers).get('Authorization');
       if(handoff) return header==='Bearer '+accessToken ? Response.json(telegramUser) : Response.json({error:'unknown_fixture_user'},{status:401});
@@ -109,6 +118,9 @@ if(g4)app.get<{Params:{id:string}}>('/fixture/commerce/:id',async req=>{
   JOIN public.users u ON u.user_id=p.user_id WHERE p.purchase_id=${req.params.id}::uuid AND p.user_id=${profile.user_id}`;
  return row??{};
 });
+if(credit)app.get('/fixture/credit-movements',async()=>sql`
+ SELECT reason,sum(amount)::int AS amount,count(*)::int AS events
+ FROM app_private.credit_ledger WHERE user_id=${profile.user_id} GROUP BY reason ORDER BY reason`);
 let handoffData;
 if(handoff&&telegramId){
  const scene='local-handoff-'+randomUUID(),owner=profile.user_id;
@@ -162,9 +174,9 @@ if(handoff&&telegramId){
  handoffData={url:link.href,buttonText:buttons[0]!.text,code:chat!.chat_code,scene,opening,telegramUser,telegramAccepted:10,telegramDenied:1};
  }
 }
-await app.listen({host:'127.0.0.1',port});
-const fixture={authId,userId:profile.user_id,accessToken,expires,gateway:`http://127.0.0.1:${port}`,database:target.pathname.slice(1),worker:Boolean(worker),...(checkQuota?{emailToken,fixtureEmail}:{}),...(handoffData?{handoff:handoffData}:{})};
+const gatewayOrigin=await app.listen({host:'127.0.0.1',port});
+const fixture={authId,userId:profile.user_id,accessToken,expires,gateway:gatewayOrigin,database:target.pathname.slice(1),worker:Boolean(worker),...(checkQuota||credit?{emailToken,fixtureEmail}:{}),...(handoffData?{handoff:handoffData}:{})};
 const evidenceRoot=resolve(process.env.MP_TEST_EVIDENCE_DIR??(existsSync('../DELIVERY_MANIFEST.json')?'../verification':'../../verification'));
 await writeFile(resolve(evidenceRoot,'browser-fixture.json'),JSON.stringify(fixture,null,2));
-console.log(`Local integrated Gateway ready on 127.0.0.1:${port}; synthetic Auth/payment adapter; real PostgreSQL.`);
+console.log(`Local integrated Gateway ready on ${gatewayOrigin}; synthetic Auth/payment adapter; real PostgreSQL.`);
 for(const signal of ['SIGINT','SIGTERM'] as const)process.on(signal,()=>{void(async()=>{await app.close();await sql.end({timeout:5});process.exit(0);})();});

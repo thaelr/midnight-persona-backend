@@ -1,18 +1,21 @@
 import {createHash} from 'node:crypto';
 import {config} from '../../config.js';
-import {WebError} from '../../web/types.js';
+import {WebError,type WebIdentity} from '../../web/types.js';
+import {verifiedMethods} from '../accounts/verifiedIdentity.js';
+import {creditPrice,creditTopupSku,topupQuote,topupProviders,type Money} from '../products/creditPricing.js';
+import {compareDecimals,normalizeDecimal} from '../../payments/providers.js';
 import type {WebCommerceRepository} from './webPurchaseRepository.js';
 import type {WebProductPlan,WebPurchase,WebCommerceQuote} from '../../web/commerceTypes.js';
-import {PaymentProviderRegistry,ProviderError,type ProviderCreateInput,type ProviderPayment} from '../../payments/providers.js';
+import {PaymentProviderRegistry,ProviderError,type PaymentProvider,type ProviderCreateInput,type ProviderPayment} from '../../payments/providers.js';
 import {hasVideoAccess} from '../access/actionEligibility.js';
 import {baseConflictsWithFull,eligibleWebUpgrade} from '../access/webUpgradeEligibility.js';
 import type {PublicPurchase} from '../../web/commercePresentation.js';
-export const purchaseReviewReasons=['duplicate_payment_requires_review','paid_scene_requires_review','paid_base_requires_review'];
+export const purchaseReviewReasons=['duplicate_payment_requires_review','paid_scene_requires_review','paid_base_requires_review','credit_held','credit_reversed','credit_blocked_before_grant','payment_proof_required'];
 export function requiresPurchaseReview(reason:string|null):boolean {
  return reason!=null && purchaseReviewReasons.includes(reason);
 }
 
-export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew'};
+export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew';settlement?:'credits'|'external';topup_credits?:number;expected_price?:Money;expected_bonus_credits?:number;expected_scene_session_id?:string;expected_variant?:string};
 
 export async function buildWebQuote(repository:WebCommerceRepository,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,userId:string,input:{chat_code?:string;sku:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew'}):Promise<WebCommerceQuote>{
   const context=input.chat_code?await repository.getContext(userId,input.chat_code):{chat_id:null,chat_code:null,character_i:null,scene_session_id:null,turn_no:0,scene_turn_no:null,scene_mode:null};
@@ -70,13 +73,24 @@ export function purchaseFingerprint(input:PurchaseInput,quote?:WebCommerceQuote)
   ...(!quote&&input.video_id?{video_id:input.video_id}:{}),
   ...(quote?.payload?.purchase_variant ? {purchase_variant:quote.payload.purchase_variant,scene_session_id:quote.scene_session_id} : {}),
   ...(quote?.payload?.grant_cycle ? {grant_cycle:quote.payload.grant_cycle,scene_session_id:quote.scene_session_id} : {}),
+  ...(input.settlement?{settlement:input.settlement,topup_credits:input.topup_credits??null,
+    expected_price:input.expected_price?{currency:input.expected_price.currency,amount:normalizeDecimal(input.expected_price.amount)}:null,
+    expected_bonus_credits:input.expected_bonus_credits??null,expected_variant:input.expected_variant??null,
+    expected_scene_session_id:input.expected_scene_session_id??null}:{}),
   ...(input.subscription_change==='upgrade'?{subscription_change:'upgrade'}:{})})).digest('hex');}
 
-export function providerInput(p:WebPurchase):ProviderCreateInput{return {order_id:p.purchase_id,attempt_id:p.payment_token,amount:p.quote.amount,currency:p.quote.currency,description:p.quote.description,...(p.chat_id==null?{user_id:p.user_id}:{chat_id:p.chat_id})};}
+export function providerInput(p:WebPurchase):ProviderCreateInput{return {order_id:p.purchase_id,attempt_id:p.payment_token,amount:p.quote.amount,currency:p.quote.currency,description:p.quote.description,...(p.quote.kind==='credit_topup'?{purpose:'credit_topup' as const,environment:p.quote.environment,
+  ...(p.provider==='paymentwings'?{fee_policy:p.quote.payload?.fee_policy as ProviderCreateInput['fee_policy']}:{})}:{}),...(p.chat_id==null?{user_id:p.user_id}:{chat_id:p.chat_id})};}
 
+function verifyProviderScope(p:WebPurchase,provider:PaymentProvider){
+  if(p.quote.kind==='credit_topup' && p.provider!=='paymentwings' &&
+     (!provider.settlementScope || p.quote.payload?.provider_scope!==provider.settlementScope))
+    throw new ProviderError('provider_environment_mismatch','ambiguous',409);
+}
 export async function createCheckout(repository:WebCommerceRepository,providers:PaymentProviderRegistry,p:WebPurchase):Promise<void>{
+  if(p.provider==='credits')return;
   if(!await repository.claimCreation(p.purchase_id))return;
-  try{const checkout=await providers.get(p.provider,'web').create(providerInput(p));await repository.bindCheckout(p.purchase_id,checkout);}
+  try{const provider=providers.get(p.provider,'web');verifyProviderScope(p,provider);const checkout=await provider.create(providerInput(p));await repository.bindCheckout(p.purchase_id,checkout);}
   catch(error){await repository.markCreationFailure(p.purchase_id,!(error instanceof ProviderError)||error.outcome==='ambiguous',error instanceof ProviderError?error.code:'provider_creation_uncertain');}
  }
 
@@ -94,6 +108,11 @@ export async function recoverPending(repository:WebCommerceRepository):Promise<v
 
 export async function notification(repository:WebCommerceRepository,providers:PaymentProviderRegistry,providerId:string,raw:string,signature:string|undefined){
   const provider=providers.get(providerId,'web');
+  if(provider.observeNotification){
+    const observation=provider.observeNotification(raw);
+    const observed=await repository.recordProviderObservation(providerId,observation.external_id,observation.environment);
+    return {accepted:true,purchase_id:observed.purchase_id,status:observed.status};
+  }
   if(!provider.verifyNotification)throw new WebError(404,'notification_not_supported');
   const payment:ProviderPayment=provider.verifyNotification(raw,signature);
   let p:WebPurchase|null=null;
@@ -101,29 +120,75 @@ export async function notification(repository:WebCommerceRepository,providers:Pa
   if(!p)p=await repository.getByProviderExternal(providerId,payment.external_payment_id);
   if(!p)throw new WebError(404,'purchase_not_found');
   // The repository revalidates immutable order, provider, IDs, currency and amount under lock.
-  p=await repository.confirmVerified(p.purchase_id,payment);
+  verifyProviderScope(p,provider);
+  const bound=payment.provider==='sbp' && payment.order_id===null && p.provider==='sbp' && p.external_payment_id===payment.external_payment_id;
+  p=await repository.confirmVerified(p.purchase_id,bound?{...payment,order_id:p.purchase_id}:payment);
   p=await recover(repository,p);
   return {accepted:true,purchase_id:p.purchase_id,status:p.status};
  }
 
-export async function purchase(repository:WebCommerceRepository,providers:PaymentProviderRegistry,consent:(userId:string)=>Promise<void>,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,input:PurchaseInput){
+export async function purchase(repository:WebCommerceRepository,providers:PaymentProviderRegistry,consent:(userId:string)=>Promise<void>,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,input:PurchaseInput,identityProof?:WebIdentity){
   await consent(userId);
   const old=await repository.findByClient(userId,input.client_message_id);
-  if(old){if(old.fingerprint!==purchaseFingerprint(input,old.quote)||(input.video_id&&input.video_id!==old.quote.video_id))throw new WebError(409,'idempotency_conflict');if(old.status==='created')await createCheckout(repository,providers,old);return publicPurchase(await recover(repository,await repository.getOwned(userId,old.purchase_id)));}
+  if(old){
+   const confirmedVideo = input.video_id != null || (old.provider==='credits' && old.quote.video_id != null);
+   if(old.fingerprint!==purchaseFingerprint(input,old.quote) || (confirmedVideo && input.video_id!==old.quote.video_id))
+    throw new WebError(409,'idempotency_conflict');
+   if(old.status==='created')await createCheckout(repository,providers,old);
+   return publicPurchase(await recover(repository,await repository.getOwned(userId,old.purchase_id)));
+  }
   const identity=purchaseFingerprint(input);
   const receipt=()=>repository.findFreeFeature(userId,input.client_message_id,identity);
   const previous=await receipt();
   if(previous)return previous;
   try{
-   const quote=await buildWebQuote(repository,plans,userId,input);
+   const topup=input.sku===creditTopupSku;
+   if(!config.webCredits.enabled && (input.settlement || topup || input.topup_credits!==undefined || input.expected_price))
+     throw new WebError(409,'credit_feature_disabled');
+   if(topup && (input.chat_code || input.media_id || input.video_id || input.subscription_change || input.settlement!=='external'))
+     throw new WebError(400,'invalid_topup');
+   if(!topup && (input.topup_credits!==undefined || input.expected_bonus_credits!==undefined))throw new WebError(400,'invalid_topup');
+   const quote=topup?topupQuote(input.topup_credits,input.provider,topupProviders(providers)):await buildWebQuote(repository,plans,userId,input);
    const fingerprint=purchaseFingerprint(input,quote);
+   if(config.webCredits.enabled && (input.settlement || input.expected_scene_session_id || input.expected_variant)){
+    if(input.settlement==='credits' && quote.video_id && input.video_id!==quote.video_id)throw new WebError(409,'stale_video_offer');
+    if((input.settlement==='credits' && input.provider) || (input.settlement==='external' && !input.provider))throw new WebError(400,'invalid_settlement');
+    if(input.settlement==='external' && !topup && quote.kind!=='subscription')throw new WebError(409,'credits_required');
+    if(quote.scene_session_id && quote.kind!=='subscription' && input.expected_scene_session_id!==quote.scene_session_id)throw new WebError(409,'stale_scene');
+    if((input.expected_variant??null)!==(quote.payload?.purchase_variant??null))throw new WebError(409,'stale_offer');
+   }
    if(quote.kind==='photo'&&quote.media_id){const free=await repository.unlockFree(userId,input.chat_code!,quote.media_id,quote);if(free.unlocked)return free;}
    if(quote.kind==='feature'){const free=await repository.redeemFreeFeature(userId,quote,input.client_message_id,identity);if(free.available)return free;}
+   if(config.webCredits.enabled){
+    const internal=input.settlement==='credits';
+    if (!input.settlement)throw new WebError(400,'settlement_required');
+    if (topup || internal) {
+      if (!identityProof || !verifiedMethods(identityProof).length) throw new WebError(403,'registration_required');
+    }
+    if (internal){
+      const rub=Number(quote.amount),price=creditPrice(rub);
+      if (price==null)throw new WebError(409,'web_price_unavailable');
+      quote.payload={...quote.payload,original_quote_rub:rub,...(typeof quote.payload?.original_amount==='number'?{original_settlement_amount:creditPrice(quote.payload.original_amount)}:{})};
+      quote.amount=String(price);quote.currency='CRD';
+    }
+    if(!topup && input.provider==='paymentwings')throw new WebError(400,'payment_method_unavailable');
+    quote.settlement=input.settlement;
+    if(!input.expected_price || input.expected_price.currency!==quote.currency || compareDecimals(input.expected_price.amount,quote.amount)!==0 ||
+       (topup && input.expected_bonus_credits!==quote.payload?.bonus_credits))throw new WebError(409,'price_changed');
+    if(internal){
+      const result=await repository.createOrGet(userId,input.client_message_id,fingerprint,quote,'credits',identityProof);
+      return publicPurchase(await recover(repository,result.purchase));
+    }
+   }
    if(!input.provider)throw new WebError(402,'payment_required');
    if(quote.amount==='0')throw new WebError(409,'web_price_unavailable');
    if(!providers.list('web').includes(input.provider))throw new WebError(400,'payment_method_unavailable');
    const provider=providers.get(input.provider,'web');
-   const result=await repository.createOrGet(userId,input.client_message_id,fingerprint,quote,provider.id);
+   if(topup && provider.id!=='paymentwings'){
+    if(!provider.settlementScope)throw new WebError(409,'provider_environment_unavailable');
+    quote.payload={...quote.payload,provider_scope:provider.settlementScope};
+   }
+   const result=await repository.createOrGet(userId,input.client_message_id,fingerprint,quote,provider.id,identityProof);
    const p=result.purchase;
    await createCheckout(repository,providers,p);
    return publicPurchase(await repository.getOwned(userId,p.purchase_id));
@@ -137,9 +202,9 @@ export async function purchase(repository:WebCommerceRepository,providers:Paymen
 
 export async function status(repository:WebCommerceRepository,providers:PaymentProviderRegistry,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,id:string){
   let p=await repository.getOwned(userId,id);
-  if(p.status==='pending'&&p.external_payment_id){
+  if(p.status==='pending'&&p.external_payment_id&&p.provider!=='credits'){
    const provider=providers.get(p.provider,'web');
-   if(provider.getStatus){try{p=await repository.confirmVerified(p.purchase_id,await provider.getStatus(p.external_payment_id,providerInput(p)));}catch(error){if(!(error instanceof ProviderError))throw error;}}
+   if(provider.getStatus){try{verifyProviderScope(p,provider);p=await repository.confirmVerified(p.purchase_id,await provider.getStatus(p.external_payment_id,providerInput(p)));}catch(error){if(!(error instanceof ProviderError))throw error;}}
   }
   return publicPurchase(await recover(repository,p));
  }

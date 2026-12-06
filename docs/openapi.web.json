@@ -2158,7 +2158,7 @@
             }
           },
           "402": {
-            "description": "Payment required: no free right was available and no payment provider was supplied",
+            "description": "No free right is available, or insufficient credits. An insufficient_credits response includes required, current and shortfall.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2262,7 +2262,7 @@
                   "provider": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]{0,31}$",
-                    "description": "Optional for redemption of an existing free right. Required for paid checkout; valid options come from the server catalog. No Telegram Stars on Web."
+                    "description": "External checkout provider selected from the server offer. Omit for internal credit settlement or redemption."
                   },
                   "media_id": {
                     "type": "string",
@@ -2280,6 +2280,53 @@
                     "type": "string",
                     "format": "uuid",
                     "description": "Expected server-selected clip for the displayed photo offer. A changed selection is rejected."
+                  },
+                  "settlement": {
+                    "type": "string",
+                    "enum": [
+                      "credits",
+                      "external"
+                    ]
+                  },
+                  "expected_price": {
+                    "type": "object",
+                    "required": [
+                      "amount",
+                      "currency"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "amount": {
+                        "type": "string",
+                        "pattern": "^(0|[1-9]\\d{0,12})(\\.\\d{1,2})?$"
+                      },
+                      "currency": {
+                        "type": "string",
+                        "pattern": "^(CRD|RUB|USD)$"
+                      }
+                    },
+                    "description": "Confirmed displayed price. Required for settlements when credit commerce is active."
+                  },
+                  "topup_credits": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "expected_scene_session_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "expected_variant": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "expected_bonus_credits": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "Required for credit_topup, including zero. The server checks the displayed bonus before creating the checkout."
                   }
                 },
                 "required": [
@@ -2726,7 +2773,7 @@
             }
           },
           "402": {
-            "description": "Payment required; select a configured Web provider",
+            "description": "No free right is available, or insufficient credits. An insufficient_credits response includes required, current and shortfall.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2840,7 +2887,44 @@
                   },
                   "provider": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                    "description": "External checkout provider selected from the server offer. Omit for internal credit settlement or redemption."
+                  },
+                  "settlement": {
+                    "type": "string",
+                    "enum": [
+                      "credits",
+                      "external"
+                    ]
+                  },
+                  "expected_price": {
+                    "type": "object",
+                    "required": [
+                      "amount",
+                      "currency"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "amount": {
+                        "type": "string",
+                        "pattern": "^(0|[1-9]\\d{0,12})(\\.\\d{1,2})?$"
+                      },
+                      "currency": {
+                        "type": "string",
+                        "pattern": "^(CRD|RUB|USD)$"
+                      }
+                    },
+                    "description": "Confirmed displayed price. Required for settlements when credit commerce is active."
+                  },
+                  "expected_scene_session_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "expected_variant": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
                   }
                 },
                 "required": [
@@ -4604,6 +4688,342 @@
           }
         }
       }
+    },
+    "/web/commerce/paymentwings/webhook": {
+      "post": {
+        "operationId": "paymentwingsNotification",
+        "summary": "Receive a signed PaymentWings observation",
+        "description": "Validates the legacy transaction and timestamp signature in the configured environment. The notification records an observation only. A claimed status is insufficient to credit an account.",
+        "security": [],
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "txn",
+                  "timestamp",
+                  "signature",
+                  "status"
+                ],
+                "properties": {
+                  "txn": {
+                    "type": "string",
+                    "pattern": "^(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[Tt][Rr][Nn]_[a-zA-Z0-9]{1,64})$"
+                  },
+                  "timestamp": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "signature": {
+                    "type": "string",
+                    "pattern": "^[a-fA-F0-9]{32}$"
+                  },
+                  "status": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "metadata": {
+                    "type": "string",
+                    "maxLength": 256
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "accepted": {
+                      "const": true,
+                      "type": "boolean"
+                    },
+                    "purchase_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "accepted",
+                    "purchase_id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed provider event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Provider authentication failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Provider or associated purchase not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Notification does not match the stored order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Provider temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/web/commerce/sbp/webhook": {
+      "post": {
+        "operationId": "plategaNotification",
+        "summary": "Receive a merchant-authenticated Platega SBP transaction or refund",
+        "description": "The Gateway verifies merchant authentication and the stored order, method, currency and principal. Partial or declined refunds are recorded for review. Numeric refund fields are parsed from the original JSON.",
+        "security": [],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-MerchantId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Secret",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": [
+                  "id",
+                  "payload",
+                  "amount",
+                  "currency",
+                  "paymentMethod",
+                  "status"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                  },
+                  "payload": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "amount": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9]+(?:\\.[0-9]+)?$"
+                      }
+                    ]
+                  },
+                  "currency": {
+                    "const": "RUB"
+                  },
+                  "paymentMethod": {
+                    "const": 2
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "CONFIRMED",
+                      "PENDING",
+                      "CANCELED",
+                      "CHARGEBACKED",
+                      "PARTIALLY_REFUNDED",
+                      "DISPUTED"
+                    ]
+                  },
+                  "refundId": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                  },
+                  "refundStatus": {
+                    "type": "string",
+                    "enum": [
+                      "Succeeded",
+                      "Declined"
+                    ]
+                  },
+                  "refundAmount": {
+                    "type": "number"
+                  },
+                  "refundedAmount": {
+                    "type": "number"
+                  },
+                  "refundableAmount": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "accepted": {
+                      "const": true,
+                      "type": "boolean"
+                    },
+                    "purchase_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "accepted",
+                    "purchase_id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed provider event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Provider authentication failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Provider or associated purchase not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Notification does not match the stored order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Provider temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4653,7 +5073,37 @@
             }
           },
           "details": {
-            "$ref": "#/components/schemas/MessageQuota"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageQuota"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "required": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "current": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "shortfall": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "required",
+                  "current",
+                  "shortfall"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -5687,6 +6137,27 @@
           },
           "unlocked": {
             "type": "boolean"
+          },
+          "panel_id": {
+            "type": "string",
+            "description": "Stable ID of this photo panel in the owned chat and scene."
+          },
+          "panel_media_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "anchor_message_id": {
+            "type": "string",
+            "description": "Dialogue message id from the first persisted offer of this panel, scoped to its chat and scene."
+          },
+          "turn_no": {
+            "type": "integer"
+          },
+          "price_required": {
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5718,6 +6189,28 @@
           },
           "source": {
             "type": "string"
+          },
+          "panel_id": {
+            "type": "string",
+            "description": "Stable ID of this photo panel in the owned chat and scene."
+          },
+          "panel_media_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "anchor_message_id": {
+            "type": "string",
+            "description": "Dialogue message id from the first persisted offer of this panel, scoped to its chat and scene."
+          },
+          "turn_no": {
+            "type": "integer"
+          },
+          "photo_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Authorized URL from the catalog for a confirmed Web panel photo unlock."
           }
         },
         "required": [
@@ -5756,7 +6249,8 @@
             "enum": [
               "subscription",
               "photo",
-              "feature"
+              "feature",
+              "credit_topup"
             ]
           },
           "title": {
@@ -5878,6 +6372,28 @@
           "free_available": {
             "type": "boolean",
             "description": "Access currently offers a free redemption for this feature."
+          },
+          "credit_price": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "settlement_methods": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "credits",
+                "external"
+              ]
+            }
+          },
+          "external_prices": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Money"
+            }
           }
         },
         "required": [
@@ -5911,6 +6427,71 @@
           },
           "pricing_requires_chat": {
             "type": "boolean"
+          },
+          "credit_topup": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "const": "credit_topup"
+              },
+              "min_base": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "max_base": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "registration_reward": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "quotes": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "currency": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{3}$"
+                    },
+                    "unit_minor": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "minor_digits": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 8
+                    },
+                    "bonus_percent": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 2147483647
+                    }
+                  },
+                  "required": [
+                    "currency",
+                    "unit_minor",
+                    "minor_digits",
+                    "bonus_percent"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "sku",
+              "min_base",
+              "max_base",
+              "registration_reward",
+              "quotes"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -5954,6 +6535,17 @@
           },
           "full_active": {
             "type": "boolean"
+          },
+          "credit_balance": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "credit_eligible": {
+            "type": "boolean"
+          },
+          "credit_hold": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -5992,7 +6584,8 @@
             "enum": [
               "subscription",
               "photo",
-              "feature"
+              "feature",
+              "credit_topup"
             ]
           },
           "provider": {
@@ -6074,6 +6667,23 @@
                 "type": "null"
               }
             ]
+          },
+          "settlement": {
+            "type": "string",
+            "enum": [
+              "credits",
+              "external"
+            ]
+          },
+          "base_credits": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "bonus_credits": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
           }
         },
         "required": [
@@ -6166,6 +6776,10 @@
           "panel_id": {
             "type": "string",
             "description": "Stable ID of this photo panel in the owned chat and scene."
+          },
+          "anchor_message_id": {
+            "type": "string",
+            "description": "Dialogue message id from the first persisted offer of this panel, scoped to its chat and scene."
           }
         },
         "required": [
@@ -6284,6 +6898,10 @@
                     "panel_id": {
                       "type": "string",
                       "description": "Stable ID of this photo panel in the owned chat and scene."
+                    },
+                    "anchor_message_id": {
+                      "type": "string",
+                      "description": "Dialogue message id from the first persisted offer of this panel, scoped to its chat and scene."
                     }
                   },
                   "required": [

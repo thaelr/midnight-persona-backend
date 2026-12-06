@@ -15,14 +15,16 @@ import {WebCommerceService} from '../../src/web/commerce.ts';
 
 // Run from the Gateway checkout with MP_VIDEO_BROWSER=1 and TEST_DATABASE_URL set to the isolated database.
 // The Web checkout supplies its build, Playwright and two neutral video files.
-export async function run({db,accounts,decisions,providers,o,m}){
+export async function run({db,accounts,decisions,providers,o,m,photoScenario}){
  const web=resolve(process.env.MP_TEST_WEB_ROOT??'../midnight-persona-web');
  const {chromium,expect}=createRequire(resolve(web,'package.json'))('@playwright/test');
  const dist=resolve(web,'dist'),index=await readFile(resolve(dist,'index.html'));
  const second=randomUUID(),paired=randomUUID();
- await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status) VALUES(1,${paired},${m.signature},'fixture',${paired+'.png'},'ready')`;
- await db`INSERT INTO public.video_catalog(video_id,character_i,media_signature,source_photo_uuid,storage_path,status) VALUES(${second},1,${m.signature},${paired},${second+'.mp4'},'ready')`;
- await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1}' WHERE user_id=${o.userId}`;
+ if(!photoScenario){
+  await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status) VALUES(1,${paired},${m.signature},'fixture',${paired+'.png'},'ready')`;
+  await db`INSERT INTO public.video_catalog(video_id,character_i,media_signature,source_photo_uuid,storage_path,status) VALUES(${second},1,${m.signature},${paired},${second+'.mp4'},'ready')`;
+  await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1}' WHERE user_id=${o.userId}`;
+ }
  const [identity]=await db`SELECT external_id FROM public.user_identities WHERE user_id=${o.userId} AND provider='supabase'`;
  const authId=identity.external_id,expires=Math.floor(Date.now()/1000)+3600;
  const foreignAuthId=randomUUID(),foreignToken='fixture-reader-'+randomUUID();
@@ -41,7 +43,7 @@ export async function run({db,accounts,decisions,providers,o,m}){
   async verify(header){
    const id=header==='Bearer '+token?authId:header==='Bearer '+foreignToken?foreignAuthId:null;
    if(!id)throw new WebError(401,'unauthorized');
-   return {auth_user_id:id,is_anonymous:false,display_name:'Video fixture',locale:'en'};
+   return {auth_user_id:id,is_anonymous:false,display_name:'Media fixture',locale:'en',...(photoScenario?{auth_methods:['email']}:{})};
   }
  }}});
  app.addHook('onResponse',async(req,reply)=>{
@@ -75,6 +77,7 @@ export async function run({db,accounts,decisions,providers,o,m}){
   },{token,authId,expires});
   await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
   const page=await context.newPage();
+  if(photoScenario)return await photoScenario({db,page,context,origin,o,expect});
   await page.goto(origin+'/#chats/'+o.code);
   const panel=page.locator('.chat-photo-panel'),animate=panel.getByRole('button',{name:/Animate photo/}),prev=panel.getByRole('button',{name:'Previous item'});
   const play=async color=>{

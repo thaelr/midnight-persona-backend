@@ -2,6 +2,7 @@ import { iso } from '../../web/history.js';
 import { sql } from '../../db.js';
 import { config } from '../../config.js';
 import { loadDailyMessageUsage, webMessageQuota } from '../access/messageQuota.js';
+import { registrationReward } from '../access/creditReward.js';
 import { verifiedMethods } from './verifiedIdentity.js';
 import { WebError, type WebIdentity, type WebProfile } from '../../web/types.js';
 type DB = Pick<typeof sql, 'unsafe'>;
@@ -38,10 +39,11 @@ export async function bootstrap(query: typeof sql, identity: WebIdentity): Promi
   }
   const result=row?.result;
   if(result?.status==='error'){
-   const allowed=new Set(['subscription_conflict','telegram_identity_conflict','telegram_account_conflict','identity_conflict','account_busy']);
+   const allowed=new Set(['subscription_conflict','credit_account_conflict','telegram_identity_conflict','telegram_account_conflict','identity_conflict','account_busy']);
    throw new WebError(allowed.has(result.code)?409:500,allowed.has(result.code)?result.code:'internal_error');
   }
   if(result?.status!=='linked'||typeof result.user_id!=='string')throw new WebError(500,'internal_error');
+  await registrationReward(query,result.user_id,identity);
   return getMe(query, result.user_id, identity);
  }
 

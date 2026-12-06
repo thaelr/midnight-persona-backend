@@ -12,6 +12,10 @@ export type WebQuickReplies = {scene_session_id:string;turn_no:number;options:(s
 export type WebMessage = { id: string; role: 'user' | 'assistant'; text: string; source: string; scene_session_id: string | null; turn_no: number; created_at: string; media_kind?: 'photo' | 'video'; media_id?: string; video_delivery_id?: string; photo_url?: string | null; client_message_id?: string };
 export type WebEvent = { cursor: string; type: 'message' | 'scene' | 'operation_status' | 'quick_replies' | 'media_offer' | 'media_unlocked' | 'video_delivered'; data: Record<string, unknown>; created_at: string };
 export type WebDeliveryEvent = { event_id: string; user_id: string; chat_id: number; character_i: number; scene_mode: SceneMode; source: 'web'; action: WebAction; data: { user_message?: string; client_message_id: string; entry_mode?: 'fast_scene_skip'; payment_token?: string; feature_key?: 'fast_scene_skip' } };
+export class InsufficientCreditsError extends Error {
+  readonly code='insufficient_credits';
+  constructor(readonly required:number,readonly current:number){super('insufficient_credits');}
+}
 export class WebError extends Error {
   constructor(readonly statusCode: number, readonly code: string, readonly details?: MessageQuota) { super(code); }
 }

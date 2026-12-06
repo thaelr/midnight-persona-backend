@@ -561,6 +561,7 @@ export function buildApp(options: BuildAppOptions = {}) {
     });
     if (web.features) registerWebFeatures(app, {
       ...web, features: web.features, telegramClientId: config.TELEGRAM_LOGIN_CLIENT_ID,
+      recheckRegistration: config.webCredits.enabled,
       telegramVerifier: web.telegramVerifier ?? new TelegramLoginVerifier(config.TELEGRAM_LOGIN_CLIENT_ID),
     });
     if (web.commerce) {

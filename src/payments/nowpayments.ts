@@ -1,4 +1,5 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { parseProviderJson as parseBody } from "./providerJson.js";
 import { compareDecimals, normalizeDecimal, ProviderError, type PaymentProvider, type ProviderCheckout, type ProviderCreateInput, type ProviderPayment } from "./providers.js";
 
 export type NowPaymentsOptions = {
@@ -31,49 +32,6 @@ function httpsUrl(value: string): string {
   return url.toString();
 }
 
-/** Preserve top-level number lexemes and reject duplicate keys. JSON.parse alone loses precision. */
-function parseBody(raw: string): { object: JsonRecord; rawFields: Map<string, string> } {
-  if (raw.length > 65_536) throw new ProviderError("invalid_provider_payload", "definite_failure", 400);
-  let object: unknown;
-  try { object = JSON.parse(raw); } catch { throw new ProviderError("invalid_provider_payload", "definite_failure", 400); }
-  if (!object || typeof object !== "object" || Array.isArray(object)) throw new ProviderError("invalid_provider_payload", "definite_failure", 400);
-  const fields = new Map<string, string>();
-  let index = 0;
-  const ws = () => { while (/\s/u.test(raw[index] ?? "") && index < raw.length) index++; };
-  const stringEnd = () => {
-    index++;
-    while (index < raw.length) {
-      if (raw[index] === "\\") { index += 2; continue; }
-      if (raw[index++] === '"') return;
-    }
-  };
-  const skipValue = () => {
-    if (raw[index] === '"') { stringEnd(); return; }
-    if (raw[index] === "{" || raw[index] === "[") {
-      let depth = 0;
-      do {
-        if (raw[index] === '"') { stringEnd(); continue; }
-        if (raw[index] === "{" || raw[index] === "[") depth++;
-        if (raw[index] === "}" || raw[index] === "]") depth--;
-        index++;
-      } while (depth > 0 && index < raw.length);
-      return;
-    }
-    while (index < raw.length && !/[\s,}]/u.test(raw[index]!)) index++;
-  };
-  ws(); index++; ws();
-  while (raw[index] !== "}") {
-    const keyStart = index; stringEnd();
-    const key = JSON.parse(raw.slice(keyStart, index)) as string;
-    if (fields.has(key)) throw new ProviderError("duplicate_provider_field", "definite_failure", 400);
-    ws(); index++; ws();
-    const valueStart = index; skipValue();
-    fields.set(key, raw.slice(valueStart, index));
-    ws(); if (raw[index] === "}") break;
-    index++; ws();
-  }
-  return { object: object as JsonRecord, rawFields: fields };
-}
 
 function fieldText(value: unknown, name: string): string {
   if (typeof value !== "string" || !value.length || value.length > 256) throw new ProviderError(`invalid_${name}`, "definite_failure", 400);
@@ -125,11 +83,13 @@ function normalizedPayment(raw: string): ProviderPayment {
 export class NowPaymentsProvider implements PaymentProvider {
   readonly id = "nowpayments";
   readonly platforms = ["web"] as const;
+  readonly settlementScope:string;
   private readonly base: string;
   private readonly timeoutMs: number;
   private readonly fetcher: typeof fetch;
   constructor(private readonly options: NowPaymentsOptions) {
     this.base = httpsUrl(options.apiBaseUrl ?? "https://api.nowpayments.io/v1").replace(/\/+$/u, "");
+    this.settlementScope=createHash('sha256').update(JSON.stringify([this.id,this.base,options.ipnSecret])).digest('hex');
     for (const url of [options.callbackUrl, options.successUrl, options.cancelUrl]) httpsUrl(url);
     if (!options.apiKey || !options.ipnSecret) throw new Error("NOWPayments API and IPN credentials are required");
     this.timeoutMs = options.timeoutMs ?? 15_000;
@@ -161,7 +121,7 @@ export class NowPaymentsProvider implements PaymentProvider {
     if (compareDecimals(amount, "0") <= 0) throw new ProviderError("invalid_amount", "definite_failure", 400);
     const orderId = fieldText(input.order_id, "order_id");
     const priceCurrency = currency(input.currency).toLowerCase();
-    if (priceCurrency === "xtr") throw new ProviderError("unsupported_price_currency", "definite_failure", 400);
+    if (priceCurrency === "xtr" || priceCurrency === "crd") throw new ProviderError("unsupported_price_currency", "definite_failure", 400);
     const fields = JSON.stringify({ price_currency: priceCurrency, order_id: orderId, order_description: input.description.slice(0, 500), ipn_callback_url: this.options.callbackUrl, success_url: this.options.successUrl, cancel_url: this.options.cancelUrl });
     // Decimal text is validated above and injected only as a JSON number; no floating conversion.
     const body = `{"price_amount":${amount},${fields.slice(1)}`;

@@ -6,9 +6,190 @@ import type {AddressInfo} from 'node:net';
 import postgres from 'postgres';
 import {installTestEnv} from './testEnv.js';
 
+test('native Web debounce combines two messages and measures worker acknowledgement', {skip:!process.env.NATIVE_MEDIA_DEBOUNCE_URL},async t=>{
+ const url=new URL(process.env.TEST_DATABASE_URL!);
+ assert.equal(url.hostname,'127.0.0.1');assert.equal(url.pathname,'/mp_v31_media_native_test');
+ const endpoint=new URL(process.env.NATIVE_MEDIA_DEBOUNCE_URL!);assert.equal(endpoint.hostname,'127.0.0.1');
+ process.env.DATABASE_URL=url.href;installTestEnv();installQueuePlans();
+ process.env.DAILY_FREE_LIMITS_JSON='{"messages":40,"registered_messages":40,"photos":3}';
+ const [{WebRepository},{WebDeliveryWorker,createWebDeliveryTransport}]=await Promise.all([
+  import('../src/modules/chats/webRepository.js'),import('../src/web/delivery.js')]);
+ const db=postgres(url.href,{max:6,prepare:false,onnotice:()=>{}});t.after(()=>db.end());
+ const repo=new WebRepository(db),ackAt=new Map<string,number>();
+ const real=createWebDeliveryTransport({url:endpoint.href,secret:'local-web-fixture-secret',allowLoopbackHttp:true});
+ const transport={timeoutMs:real.timeoutMs,async send(...args:Parameters<typeof real.send>){
+  await real.send(...args);ackAt.set(args[0].event_id,performance.now());
+ }};
+ const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
+ const until=async(probe:()=>Promise<boolean>,why:string)=>{
+  const end=performance.now()+35_000;
+  while(performance.now()<end){if(await probe())return;await sleep(20);}
+  assert.fail(why);
+ };
+ const owner=async()=>{
+  const user=(await repo.bootstrap({auth_user_id:randomUUID(),display_name:'Debounce fixture',locale:'en',is_anonymous:false})).user_id;
+  await repo.updateMe(user,{language:'en'});await repo.confirmAge(user);await repo.acceptTerms(user);
+  const {chat,operation}=await repo.createChat(user,1,'roleplay',randomUUID());assert.ok(operation);
+  return {user,code:chat.chat_code,opening:operation.event_id};
+ };
+ const complete=async(id:string)=>(await db`SELECT status FROM app_private.web_operations WHERE event_id=${id}::uuid`)[0]?.status==='completed';
+ const counts=async()=>await fetch('http://127.0.0.1:55453/counts').then(r=>r.json()) as {writer:number;forbiddenTelegram:number};
+ const timing=await owner(),primary=new WebDeliveryWorker({store:repo,transport});
+ primary.start(); // Uses the unchanged production default of 1000 ms.
+ try{
+  await until(()=>complete(timing.opening),'native scene start');
+  const samples:number[]=[];
+  for(const phase of [75,900,250,700,125,550,325,800,420,625]){
+   await sleep(phase);
+   const op=await repo.enqueue(timing.user,timing.code,'message',randomUUID(),'The park path looks quiet.');
+   const enqueued=performance.now();
+   await until(async()=>ackAt.has(op.event_id),'real ingress 202 acknowledgement');
+   samples.push(Math.round(ackAt.get(op.event_id)!-enqueued));
+  }
+  const sorted=[...samples].sort((a,b)=>a-b);
+  t.diagnostic('Worker enqueue commit observed to verified n8n ACK, ms '+JSON.stringify({poll_ms:1000,samples,p50:sorted[4],p95:sorted[9]}));
+ }finally{await primary.stop();}
+ await until(async()=>!(await db`SELECT 1 FROM app_private.web_operations WHERE user_id=${timing.user} AND status NOT IN ('completed','stale','failed') LIMIT 1`).length,'native timings complete');
+ const second=await owner(),burst=new WebDeliveryWorker({store:repo,transport,pollMs:300}); // Existing native browser fixture cadence.
+ burst.start();
+ try{
+  await until(()=>complete(second.opening),'native burst scene start');
+  const start=await counts(),texts=['A small bird is near the bench.','The path continues past the fountain.'];
+  const first=await repo.enqueue(second.user,second.code,'message',randomUUID(),texts[0]!);
+  const last=await repo.enqueue(second.user,second.code,'message',randomUUID(),texts[1]!);
+  await until(()=>complete(last.event_id),'winning revision committed');
+  const ackToCommitObservedMs=Math.round(performance.now()-ackAt.get(last.event_id)!);
+  assert.ok(await complete(first.event_id));
+  const receipts=await db`SELECT result,event_id FROM app_private.engine_event_receipts WHERE event_id IN (${first.event_id},${last.event_id}) ORDER BY (result->>'debounce_revision')::int`;
+  assert.deepEqual(receipts.map(r=>r.event_id),[first.event_id,last.event_id]);
+  const losing=receipts[0]!.result,winning=receipts[1]!.result;
+  assert.equal(winning.debounce_revision,losing.debounce_revision+1);
+  const turns=await db`SELECT n,user_message,assistant_text FROM public.chat_turns WHERE chat_id=${winning.chat_id} AND assistant_text IS NOT NULL`;
+  assert.equal(turns.length,1);assert.equal(Number(turns[0]!.n),winning.turn_no);
+  assert.ok(texts.every(message=>turns[0]!.user_message.includes(message)));
+  assert.ok(turns[0]!.user_message.indexOf(texts[0]!)<turns[0]!.user_message.indexOf(texts[1]!));
+  const history=await repo.history(second.user,second.code);
+  assert.ok(history.messages.some(m=>m.role==='assistant' && m.text===turns[0]!.assistant_text));
+  const stale=await db`SELECT app_private.engine_commit_turn(${JSON.stringify({...losing,assistant_text:'Superseded fixture answer'})}::text::jsonb) AS result`;
+  assert.equal(stale[0]!.result.status,'stale');
+  assert.deepEqual((await repo.history(second.user,second.code)).messages,history.messages);
+  const end=await counts();assert.equal(end.writer-start.writer,1);assert.equal(end.forbiddenTelegram,start.forbiddenTelegram);
+  t.diagnostic('Native merge '+JSON.stringify({operations:2,receipts:2,winning_revision:winning.debounce_revision,writer_calls:1,assistant_turns:1,stale_commit:'rejected',web_to_telegram:0,ack_to_commit_observed_ms:ackToCommitObservedMs}));
+ }finally{await burst.stop();}
+});
+
+function installQueuePlans(){
+ const plan={sku:'neutral',title:'Neutral',description:'Neutral',label:'Neutral',button_text:'Neutral',amount_xtr:10,amount_rub:100};process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,days:7}]);process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([plan]);process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...plan,feature_key:'scene_unlock'}]);
+}
+
+test('stored Web photo offers and unlocks retain panel identity on event replay', async t => {
+ const url=new URL(process.env.TEST_DATABASE_URL!);
+ assert.equal(url.hostname,'127.0.0.1');assert.ok(url.pathname.includes('gateway_test')||url.pathname==='/mp_v31_release_g4_commerce_test');
+ process.env.DATABASE_URL=url.href;process.env.NODE_ENV='test';installTestEnv();installQueuePlans();
+ const [{WebRepository},{WebCommerceRepository},{assertWebContract}]=await Promise.all([
+   import('../src/modules/chats/webRepository.js'),import('../src/modules/commerce/webPurchaseRepository.js'),import('./support/webContract.js')]);
+ const queries:string[]=[];
+ const db=postgres(url.href,{prepare:false,onnotice:()=>{},debug(_connection,statement){queries.push(statement);}});
+ t.after(()=>db.end());
+ const reader=new WebRepository(db),commerce=new WebCommerceRepository(db);
+ const [{user_id:user},foreign]=await db`INSERT INTO public.users(display_name) VALUES('Panel fixture'),('Separate panel fixture') RETURNING user_id` as [{user_id:string},{user_id:string}];
+ const [chat]=await db`INSERT INTO public.chat_state(user_id,source,character_i,current_turn_no) VALUES(${user},'web',1,42) RETURNING chat_id,chat_code`;
+ const code=chat!.chat_code as string,scene='media-event-'+randomUUID(),signature='panel-'+randomUUID();
+ await db`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i) VALUES(${chat!.chat_id},${scene},'roleplay',1)`;
+ await db`UPDATE public.chat_state SET active_scene_session_id=${scene} WHERE chat_id=${chat!.chat_id}`;
+ const [first,second,closed]=[randomUUID(),randomUUID(),randomUUID()] as const;
+ for(const media of [first,second,closed])await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status)
+   VALUES(1,${media},${signature},'fixture',${media+'.jpg'},'ready')`;
+ const input={sku:'fixture',media_signature:signature,scene_session_id:scene,turn_no:7,price:{amount:'100',currency:'CRD'},price_required:10};
+ const panel=(await commerce.recordOffer(user,code,{...input,media_id:first})).panel_id;
+ await commerce.recordOffer(user,code,{...input,media_id:first,turn_no:42});
+ await commerce.recordOffer(user,code,{...input,media_id:second,panel_id:panel,turn_no:10});
+ await commerce.recordOffer(user,code,{...input,media_id:closed,turn_no:15});
+ const offers=await reader.events(user,code);
+ const offered=offers.events.filter(e=>e.type==='media_offer');
+ assert.equal(offered.length,4);
+ for(const e of offered.slice(0,3)){
+   assert.equal(e.data.anchor_message_id,'t:7');assert.equal(e.data.turn_no,7);
+   assert.equal(e.data.panel_id,String(panel));assert.equal(e.data.panel_media_id,first);
+   assert.equal(e.data.scene_session_id,scene);assert.equal('photo_url' in e.data,false);
+ }
+ const locked=await commerce.gallery(user,code);
+ for(const row of locked.media){assert.equal(row.unlocked,false);assert.ok(row.created_at?.includes('T'));}
+ assertWebContract('Gallery',locked);
+ await db`SELECT app_private.web_publish(${chat!.chat_id},'media_offer',${db.json({media_kind:'photo',media_id:first,sku:'fixture',scene_session_id:scene})})`;
+ for(const [i,id] of [first,second].entries())await db`INSERT INTO public.chat_messages
+   (chat_id,scene_session_id,turn_no,seq_in_turn,sender_type,direction,source,event_type,message_type,payload_json)
+   VALUES(${chat!.chat_id},${scene},42,${i+1},'assistant','outbound','web','media.photo.unlocked.subscription','image',${db.json({uuid:id})})`;
+ const counts=async()=> (await db`SELECT (SELECT count(*) FROM public.chat_messages WHERE chat_id=${chat!.chat_id}) AS messages,
+   (SELECT count(*) FROM app_private.credit_ledger WHERE user_id=${user}) AS ledger,
+   (SELECT count(*) FROM app_private.web_purchases WHERE user_id=${user}) AS purchases,
+   (SELECT count(*) FROM app_private.web_events WHERE chat_id=${chat!.chat_id}) AS events`)[0];
+ const before=await counts();queries.length=0;
+ const page=await reader.events(user,code,offers.cursor);
+ const readQueries=queries.slice();assertWebContract('EventPage',page);
+ const legacy=page.events.find(e=>e.type==='media_offer')!;
+ assert.equal(legacy.data.anchor_message_id,'t:7');assert.equal(legacy.data.panel_media_id,first);
+ assert.equal('photo_url' in legacy.data,false);
+ const unlocked=page.events.filter(e=>e.type==='media_unlocked');assert.equal(unlocked.length,2);
+ for(const [i,e] of unlocked.entries()){
+   assert.equal(e.data.media_id,[first,second][i]);assert.equal(e.data.anchor_message_id,'t:7');
+   assert.equal(e.data.panel_id,String(panel));assert.equal(e.data.panel_media_id,first);
+   assert.ok(String(e.data.photo_url).includes(String(e.data.media_id)));
+ }
+ assert.equal(readQueries.filter(q=>/FROM public\.media_catalog WHERE uuid=ANY/i.test(q)).length,1,'one authorized catalog batch');
+ assert.ok(!readQueries.some(q=>/media_load_media_context|webProductPlans|video_deliveries/.test(q)));
+ assert.deepEqual(await reader.events(user,code,offers.cursor),page);
+ assert.deepEqual(await counts(),before);
+ await assert.rejects(reader.events(foreign.user_id,code),{code:'chat_not_found'});
+ const gallery=await commerce.gallery(user,code);assertWebContract('Gallery',gallery);
+ for(const row of gallery.media){const anchor=row.media_id===closed?'t:15':'t:7';
+   assert.equal((row as {anchor_message_id?:string}).anchor_message_id,anchor);
+   assert.equal(row.unlocked,row.media_id!==closed);if(!row.unlocked)assert.equal('photo_url' in row,false);}
+ // An already delivered photo from a previous scene still resolves against the
+ // original scene after a new panel has used the same photo and panel number.
+ const later='later-'+randomUUID();
+ await db`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i) VALUES(${chat!.chat_id},${later},'roleplay',1)`;
+ await db`UPDATE public.chat_state SET active_scene_session_id=${later} WHERE chat_id=${chat!.chat_id}`;
+ await commerce.recordOffer(user,code,{...input,scene_session_id:later,media_id:first,panel_id:panel,turn_no:29});
+ const replay=(await reader.events(user,code,offers.cursor)).events;
+ assert.deepEqual(replay.filter(e=>e.type==='media_unlocked'),unlocked);
+ assert.equal(replay.filter(e=>e.type==='media_offer'&&e.data.scene_session_id===later)[0]?.data.anchor_message_id,'t:29');
+ const restored=await commerce.gallery(user,code);assertWebContract('Gallery',restored);
+ const forBothScenes=restored.media.filter(row=>row.media_id===first);
+ assert.deepEqual(forBothScenes.map(row=>[row.scene_session_id,(row as {anchor_message_id?:string}).anchor_message_id,row.unlocked]),[[scene,'t:7',true],[later,'t:29',true]]);
+ await db`INSERT INTO public.chat_messages
+   (chat_id,scene_session_id,turn_no,seq_in_turn,sender_type,direction,source,event_type,message_type,payload_json)
+   VALUES(${chat!.chat_id},${later},43,1,'assistant','outbound','web','media.photo.unlocked.subscription','image',${db.json({uuid:first})})`;
+ const afterOpening=(await commerce.gallery(user,code)).media.filter(row=>row.media_id===first);
+ assert.deepEqual(afterOpening.map(row=>(row as {anchor_message_id?:string}).anchor_message_id).sort(),['t:29','t:7']);
+ // Scene starts store a native opening against the greeting's message id,
+ // without a Web offer. Reusing that UUID later must preserve the greeting.
+ const startPhoto=randomUUID(),beforeStart=(await reader.events(user,code)).cursor;
+ await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status)
+   VALUES(1,${startPhoto},${signature},'fixture',${startPhoto+'.jpg'},'ready')`;
+ await db`INSERT INTO public.chat_messages
+   (chat_id,scene_session_id,turn_no,scene_turn_no,seq_in_turn,sender_type,direction,source,event_type,message_type,payload_json)
+   VALUES(${chat!.chat_id},${later},44,-1,1,'assistant','outbound','web','media.photo.unlocked.free','image',${db.json({uuid:startPhoto,action_kind:'scene_start'})})`;
+ await commerce.recordOffer(user,code,{...input,scene_session_id:later,media_id:startPhoto,turn_no:45});
+ const startEvents=(await reader.events(user,code,beforeStart)).events;
+ assert.equal(startEvents.find(e=>e.type==='media_unlocked')?.data.anchor_message_id,undefined);
+ assert.equal(startEvents.find(e=>e.type==='media_offer')?.data.anchor_message_id,'t:45');
+ const startGallery=await commerce.gallery(user,code);assertWebContract('Gallery',startGallery);
+ const repeatedStart=startGallery.media.filter(row=>row.media_id===startPhoto);
+ assert.deepEqual(repeatedStart.map(row=>row.anchor_message_id??null),[null,'t:45']);
+ await db`INSERT INTO public.chat_messages
+   (chat_id,scene_session_id,turn_no,seq_in_turn,sender_type,direction,source,event_type,message_type,payload_json)
+   VALUES(${chat!.chat_id},${later},45,1,'assistant','outbound','web','media.photo.unlocked.subscription','image',${db.json({uuid:startPhoto})})`;
+ const laterUnlocks=(await reader.events(user,code,beforeStart)).events.filter(e=>e.type==='media_unlocked');
+ assert.deepEqual(laterUnlocks.map(e=>e.data.anchor_message_id??null),[null,'t:45']);
+ t.diagnostic(JSON.stringify({page_events:page.events.length,confirmed_photos:unlocked.length,
+  metadata_queries:readQueries.filter(q=>q.includes('jsonb_to_recordset')).length,catalog_batches:1,
+  purchases_unchanged:true,ledger_unchanged:true,replayed:true}));
+});
+
 test('actual PostgreSQL Web operation recovery and projection boundaries',async t=>{
  const url=process.env.TEST_DATABASE_URL!;assert.ok(url&&new URL(url).hostname==='127.0.0.1'&&(new URL(url).pathname.includes('gateway_test')||new URL(url).pathname==='/mp_v31_release_g4_commerce_test'),'Dedicated local gateway test DB required');
- process.env.DATABASE_URL=url;process.env.NODE_ENV='test';installTestEnv(); const plan={sku:'neutral',title:'Neutral',description:'Neutral',label:'Neutral',button_text:'Neutral',amount_xtr:10,amount_rub:100};process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,days:7}]);process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([plan]);process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...plan,feature_key:'scene_unlock'}]);
+ process.env.DATABASE_URL=url;process.env.NODE_ENV='test';installTestEnv();installQueuePlans();
  const [{WebRepository},{WebDeliveryWorker,createWebDeliveryTransport}]=await Promise.all([import('../src/modules/chats/webRepository.js'),import('../src/web/delivery.js')]);
  const db=postgres(url,{max:20,prepare:false,onnotice:()=>{}});t.after(()=>db.end());const repo=new WebRepository(db); await db`update app_private.web_operations set status='stale' where status in ('accepted','delivering','delivered','processing')`;
  const owner=async()=>{const userId=(await repo.bootstrap({auth_user_id:randomUUID(),display_name:'Queue fixture',locale:'en',is_anonymous:false})).user_id;await repo.updateMe(userId,{language:'en'});await repo.confirmAge(userId);await repo.acceptTerms(userId);const {chat}=await repo.createChat(userId,1,'roleplay',randomUUID());const [row]=await db`select chat_id from public.chat_state where chat_code=${chat.chat_code}`;const chatId=Number(row!.chat_id),scene='queue-'+randomUUID();await db`insert into public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i) values(${chatId},${scene},'roleplay',1)`;await db`update public.chat_state set active_scene_session_id=${scene},current_turn_no=0,scene_turn_no=0 where chat_id=${chatId}`;await db`update app_private.web_operations set status='completed' where chat_id=${chatId}`;return {userId,chatId,code:chat.chat_code,scene};};

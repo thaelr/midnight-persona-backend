@@ -1,4 +1,5 @@
 import { config } from "../config.js";
+import { parseProviderJson } from "./providerJson.js";
 
 export type CreateSbpPaymentInput = {
   token: string;
@@ -27,6 +28,9 @@ export interface SbpPaymentClient {
   getTransactionStatus?(
     externalPaymentId: string,
   ): Promise<SbpTransactionStatus | null>;
+  getTransactionDetails?(externalPaymentId: string): Promise<{
+    id: string; status: string; amount: string; currency: string; attempt: string;
+  } | null>;
 }
 
 type SbpApiPayload = {
@@ -204,9 +208,7 @@ export class SbpPaymentAdapter implements SbpPaymentClient {
     };
   }
 
-  async getTransactionStatus(
-    externalPaymentId: string,
-  ): Promise<SbpTransactionStatus | null> {
+  private async readTransaction(externalPaymentId: string): Promise<string> {
     let response: Response;
 
     try {
@@ -257,10 +259,23 @@ export class SbpPaymentAdapter implements SbpPaymentClient {
       );
     }
 
-    const payload = isObjectRecord(parsedBody)
-      ? parsedBody as SbpApiPayload
-      : null;
+    return rawBody;
+  }
 
-    return normalizeTransactionStatus(payload?.status);
+  async getTransactionStatus(id: string): Promise<SbpTransactionStatus | null> {
+    const body = await this.readTransaction(id);
+    const payload: unknown = body ? JSON.parse(body) : null;
+    return normalizeTransactionStatus(isObjectRecord(payload) ? payload.status : null);
+  }
+
+  async getTransactionDetails(id: string) {
+    const payment = parseProviderJson(await this.readTransaction(id));
+    const fields = payment.object;
+    // Platega spells the merchant field "mechantId" in TransactionStatusResponse.
+    if (fields.id !== id || fields.mechantId !== config.SBP_MERCHANT_ID || fields.paymentMethod !== "SBPQR"
+        || typeof fields.payload !== "string" || typeof fields.status !== "string") return null;
+    const details = parseProviderJson(payment.rawFields.get("paymentDetails") ?? "{}");
+    if (details.object.currency !== "RUB" || typeof details.object.amount !== "number") return null;
+    return { id, status: fields.status, amount: details.rawFields.get("amount")!, currency: "RUB", attempt: fields.payload };
   }
 }

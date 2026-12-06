@@ -20,7 +20,7 @@ export type TelegramRuntimeSettings = {
 };
 
 export type PaymentChannel = "telegram" | "web";
-export type ConfiguredPaymentMethod = "stars" | "sbp" | "nowpayments";
+export type ConfiguredPaymentMethod = "stars" | "sbp" | "nowpayments" | "paymentwings";
 
 const languageMetadataSchema = z.object({
   display_name: z.string().trim().min(1).max(80),
@@ -150,7 +150,7 @@ export class LocalizationService {
   }
 
   getPaymentMethods(locale: string | null | undefined, channel: "telegram"): Promise<Array<"stars" | "sbp">>;
-  getPaymentMethods(locale: string | null | undefined, channel: "web"): Promise<Array<"sbp" | "nowpayments">>;
+  getPaymentMethods(locale: string | null | undefined, channel: "web"): Promise<Array<"sbp" | "nowpayments" | "paymentwings">>;
   getPaymentMethods(locale: string | null | undefined, channel: PaymentChannel): Promise<ConfiguredPaymentMethod[]>;
   async getPaymentMethods(
     locale: string | null | undefined,
@@ -162,7 +162,7 @@ export class LocalizationService {
     const dictionary = await this.getExactNamespace(locale, "payment_methods");
     const configured = dictionary?.[channel];
     const methods = Array.isArray(configured)
-      ? configured.filter((value): value is ConfiguredPaymentMethod => value === "sbp" || value === "nowpayments")
+      ? configured.filter((value): value is ConfiguredPaymentMethod => value === "sbp" || value === "nowpayments" || value === "paymentwings")
       : [];
     const unique = [...new Set(methods)];
     return unique;

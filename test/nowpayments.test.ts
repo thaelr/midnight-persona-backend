@@ -106,3 +106,25 @@ test("decimal utilities preserve scale and reject non-money values", () => {
   assert.equal(compareDecimals("100.00", "1e2"), 0);
   for (const value of ["-1", "NaN", "Infinity", "1e9999", "1.2.3"]) assert.throws(() => normalizeDecimal(value), ProviderError);
 });
+
+test("new USD credit topup verifies its crypto principal separately and rejects internal CRD", async () => {
+  const adapter = new NowPaymentsProvider({ ...options, fetchImpl: mock(async (_url, request) => {
+    assert.match(String(request.body), /"price_amount":4\.99,/u);
+    return reply({ id: "654321", order_id: "credit-24", price_amount: 4.99, price_currency: "usd",
+      invoice_url: "https://nowpayments.io/payment/?iid=654321" });
+  }) });
+  const input = { ...order, purpose: "credit_topup" as const, order_id: "credit-24", amount: "4.99", currency:"USD" };
+  const invoice=await adapter.create(input);
+  assert.equal(invoice.external_id,"654321");
+  const body={...payment,order_id:"credit-24",price_amount:"4.99",price_currency:"usd",pay_amount:"0.004",actually_paid:"0.004"};
+  for (const [status, actually, expected] of [["finished","0.004","paid"],["finished","0.003999999999999999","partial"],
+    ["confirmed","0.004","pending"],["expired","0.004","expired"],["refunded","0.004","refunded"]]) {
+    const notice={...body,payment_status:status,actually_paid:actually};
+    const verified=adapter.verifyNotification(JSON.stringify(notice),sign(notice));
+    assert.equal(verified.status,expected);
+    assert.equal(verified.price_amount,"4.99");assert.equal(verified.price_currency,"USD");
+    assert.equal(verified.external_invoice_id,invoice.external_id);
+    assert.notEqual(verified.external_payment_id,invoice.external_id);
+  }
+  await assert.rejects(adapter.create({...input,currency:"CRD"}), {code:"unsupported_price_currency"});
+});

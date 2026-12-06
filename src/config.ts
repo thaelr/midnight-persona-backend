@@ -184,7 +184,32 @@ function addUniqueStringIssue(
   }
 }
 
+const flag = z.enum(["true", "false"]).default("false").transform(value => value === "true");
+const positiveTokenAmount = z.coerce.number().int().positive().max(2147483647);
+const creditProviders = z.enum(["nowpayments", "sbp", "paymentwings"]);
 const rawEnvSchema = z.object({
+  WEB_CREDITS_ENABLED: flag,
+  WEB_CREDIT_REGISTRATION_REWARD: z.coerce.number().int().min(0).max(2147483647).default(50),
+  WEB_CREDIT_TOPUP_MIN: positiveTokenAmount.default(100),
+  WEB_CREDIT_TOPUP_MAX: positiveTokenAmount.default(2147483647),
+  WEB_CREDIT_USD_UNIT_MINOR: positiveTokenAmount.optional(),
+  WEB_CREDIT_RUB_UNIT_MINOR: positiveTokenAmount.default(100),
+  WEB_CREDITS_PER_RUB: positiveTokenAmount.default(1),
+  WEB_CREDIT_BONUS_PERCENT: z.coerce.number().int().min(0).max(2147483647).default(0),
+  WEB_CREDIT_TOPUP_PROVIDERS: z.string().default("").transform(value =>
+    value.split(",").map(id => id.trim()).filter(Boolean)).pipe(z.array(creditProviders)),
+  PAYMENTWINGS_ENABLED: flag,
+  PAYMENTWINGS_MODE: z.enum(["sandbox", "live"]).default("sandbox"),
+  PAYMENTWINGS_SANDBOX_PUBLIC_KEY: z.string().trim().min(1).optional(),
+  PAYMENTWINGS_SANDBOX_PRIVATE_KEY: z.string().trim().min(1).optional(),
+  PAYMENTWINGS_SANDBOX_WEBHOOK_KEY: z.string().trim().min(1).optional(),
+  PAYMENTWINGS_LIVE_WEBHOOK_KEY: z.string().trim().min(1).optional(),
+  PAYMENTWINGS_WEBHOOK_URL: z.string().optional(),
+  PAYMENTWINGS_SUCCESS_URL: z.string().optional(),
+  PAYMENTWINGS_CANCEL_URL: z.string().optional(),
+  PAYMENTWINGS_BUYER_PAYS_FEES: flag,
+  PAYMENTWINGS_MERCHANT_PAYS_GW_FEES: flag,
+  PAYMENTWINGS_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(15000),
   PORT: z.coerce.number().int().positive().default(3000),
   HOST: z.string().min(1).default("0.0.0.0"),
   DATABASE_URL: z.string().url(),
@@ -337,6 +362,17 @@ const rawEnvSchema = z.object({
 
 const parsedEnv = rawEnvSchema.parse(process.env);
 
+if (parsedEnv.WEB_CREDIT_TOPUP_MAX < parsedEnv.WEB_CREDIT_TOPUP_MIN) {
+  throw new Error("WEB_CREDIT_TOPUP_MAX must cover WEB_CREDIT_TOPUP_MIN");
+}
+if (parsedEnv.PAYMENTWINGS_ENABLED) {
+  if (parsedEnv.PAYMENTWINGS_MODE !== "sandbox") throw new Error("PaymentWings live checkout requires provider payment proof");
+  for (const key of ["PAYMENTWINGS_SANDBOX_PUBLIC_KEY", "PAYMENTWINGS_SANDBOX_PRIVATE_KEY",
+    "PAYMENTWINGS_SANDBOX_WEBHOOK_KEY", "PAYMENTWINGS_WEBHOOK_URL", "PAYMENTWINGS_SUCCESS_URL", "PAYMENTWINGS_CANCEL_URL"] as const) {
+    if (!parsedEnv[key]) throw new Error(`PaymentWings is enabled but ${key} is missing`);
+  }
+}
+
 if (parsedEnv.SBP_ENABLED || parsedEnv.NOWPAYMENTS_ENABLED) {
   const pass = parsedEnv.MEDIA_ACTION_PLANS_JSON.find(plan => plan.feature_key === "video_pass");
   if (pass?.scene_unlock_upgrade?.amount_rub === null) {
@@ -407,6 +443,16 @@ if (normalizedSbpConfig.SBP_ENABLED) {
 
 export const config = {
   ...parsedEnv,
+  webCredits: {
+    enabled: parsedEnv.WEB_CREDITS_ENABLED, registrationReward: parsedEnv.WEB_CREDIT_REGISTRATION_REWARD,
+    topupMin: parsedEnv.WEB_CREDIT_TOPUP_MIN, topupMax: parsedEnv.WEB_CREDIT_TOPUP_MAX,
+    usdUnitMinor: parsedEnv.WEB_CREDIT_USD_UNIT_MINOR, rubUnitMinor: parsedEnv.WEB_CREDIT_RUB_UNIT_MINOR,
+    creditsPerRub: parsedEnv.WEB_CREDITS_PER_RUB,
+    bonusPercent: parsedEnv.WEB_CREDIT_BONUS_PERCENT, topupProviders: parsedEnv.WEB_CREDIT_TOPUP_PROVIDERS as readonly string[],
+    paymentWingsMode: parsedEnv.PAYMENTWINGS_MODE,
+    paymentWingsFeePolicy: { buyer_pays_fees: parsedEnv.PAYMENTWINGS_BUYER_PAYS_FEES,
+      merchant_pays_gw_fees: parsedEnv.PAYMENTWINGS_MERCHANT_PAYS_GW_FEES },
+  },
   ...normalizedSbpConfig,
   // The legacy message limit applies only when the combined config is absent.
   DAILY_FREE_LIMITS_JSON: parsedEnv.DAILY_FREE_LIMITS_JSON ?? {

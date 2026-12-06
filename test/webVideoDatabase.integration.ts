@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,createHmac} from 'node:crypto';
+import {writeFile} from 'node:fs/promises';
 import postgres from 'postgres';
 import {assertWebContract} from './support/webContract.js';
 import {installTestEnv,testTelegramUxCopy} from './testEnv.js';
@@ -16,15 +17,17 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   {...invoice,sku:'test_video_pass',feature_key:'video_pass',amount_rub:500,scene_unlock_upgrade:{amount_xtr:91,amount_rub:333,discount_percent:50}}]);
  process.env.MEDIA_VIDEO_ENABLED='true';process.env.MEDIA_UPGRADE_DISCOUNT_PERCENT='10';process.env.MEDIA_FULL_DISCOUNT_PERCENT='15';process.env.SUPABASE_URL='https://example.supabase.co';process.env.SUPABASE_SERVICE_ROLE_KEY='synthetic';
  const [{WebRepository},{WebCommerceRepository},{WebCommerceService},{WebVideoAccess},{VideoCommerceRepository},{MediaCommerceDecisionService},{MediaCommerceRepository},{PaymentProviderRegistry}]=await Promise.all([import('../src/modules/chats/webRepository.js'),import('../src/modules/commerce/webPurchaseRepository.js'),import('../src/web/commerce.js'),import('../src/modules/media/webVideoAccess.js'),import('../src/modules/media/videoRepository.js'),import('../src/application/mediaCommerceDecision.js'),import('../src/application/mediaCommerceRepository.js'),import('../src/payments/providers.js')]);
- const db=postgres(url,{max:8,prepare:false,onnotice:()=>{}});t.after(()=>db.end());
+ let measuredQueries:string[]|null=null;
+ const db=postgres(url,{max:8,prepare:false,onnotice:()=>{},debug:(_connection,statement)=>{measuredQueries?.push(statement);}});t.after(()=>db.end());
  const accounts=new WebRepository(db);let signed=0;
  const access=new WebVideoAccess(db,async()=>{signed++;return 'https://example.invalid/synthetic-signed-video';});
  const repo=new WebCommerceRepository(db,access);
  const decisions=new MediaCommerceDecisionService(new MediaCommerceRepository(db),{async createStarsInvoice(){throw new Error('Forbidden external call');}},null,new VideoCommerceRepository(db),undefined,{async getTelegramCopy(){return testTelegramUxCopy;}});
  const provider={id:'test_video',platforms:['web' as const],async create(input:any){return {external_id:'external-'+input.order_id,external_kind:'payment' as const,checkout_url:'https://example.invalid/pay',expires_at:null};},verifyNotification(raw:string){return JSON.parse(raw);}};
  const service=new WebCommerceService(repo,new PaymentProviderRegistry([provider]),decisions,accounts);
- const owner=async()=>{
-  const userId=(await accounts.bootstrap({auth_user_id:randomUUID(),is_anonymous:false,display_name:'Video fixture',locale:'en'})).user_id;
+ const owner=async(confirmed=false)=>{
+  const identity={auth_user_id:randomUUID(),is_anonymous:false,display_name:'Video fixture',locale:'en',...(confirmed?{auth_methods:['email' as const]}:{})};
+  const userId=(await accounts.bootstrap(identity)).user_id;
   await accounts.updateMe(userId,{language:'en'});
   await accounts.confirmAge(userId);await accounts.acceptTerms(userId);
   const created=await accounts.createChat(userId,1,'roleplay',randomUUID());
@@ -32,18 +35,87 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   await db`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i) VALUES(${chatId},${scene},'roleplay',1)`;
   await db`UPDATE public.chat_state SET active_scene_session_id=${scene},current_turn_no=0,scene_turn_no=0 WHERE chat_id=${chatId}`;
   await db`UPDATE app_private.web_operations SET status='completed' WHERE chat_id=${chatId}`;
-  return {userId,chatId,scene,code:created.chat.chat_code};
+  return {userId,chatId,scene,code:created.chat.chat_code,identity};
  };
- const media=async(o:Awaited<ReturnType<typeof owner>>)=>{
+ const media=async(o:Awaited<ReturnType<typeof owner>>,open=true)=>{
   const id=randomUUID(),vid=randomUUID(),loc='fixture'+id.replaceAll('-',''),signature=loc+'_close_sitting_dress_front';
   await db`UPDATE public.chat_scene_sessions SET entry_scene_start_hint_json=${db.json({location:loc,pose:'sitting',clothes:'dress',partner_position:'front'})} WHERE chat_id=${o.chatId} AND scene_session_id=${o.scene}`;
   await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status) VALUES(1,${id},${signature},'fixture',${id+'.png'},'ready')`;
   await db`INSERT INTO public.video_catalog(video_id,character_i,media_signature,source_photo_uuid,storage_path,status) VALUES(${vid},1,${signature},${id},${vid+'.mp4'},'ready')`;
   await service.prepareOffer(o.userId,o.code,{media_id:id,sku:'test_photo_video',media_signature:signature});
   const offer=await repo.getOffer(o.userId,o.code,id);assert.ok(offer);
-  const opened=await service.unlock(o.userId,o.code,id,{client_message_id:randomUUID()});assert.equal('unlocked' in opened&&opened.unlocked,true);
+  if(open){const opened=await service.unlock(o.userId,o.code,id,{client_message_id:randomUUID()});assert.equal('unlocked' in opened&&opened.unlocked,true);}
   return {id,vid,signature,panel:offer.panel_id};
  };
+ if(process.env.MP_PHOTO_BROWSER_EVIDENCE)return t.test('Chromium records photo delivery timings through real HTTP and PostgreSQL',async()=>{
+  const {webCredits}=(await import('../src/config.js')).config;
+  const old={enabled:webCredits.enabled,registrationReward:webCredits.registrationReward};
+  Object.assign(webCredits,{enabled:true,registrationReward:process.env.MP_PHOTO_CREDITS_ONLY==='1'?2500:500});
+  try{
+   const o=await owner(true);
+   const integration=await import(new URL('./support/webVideoBrowser.mjs',import.meta.url).href);
+   const timings=await import(new URL('./support/webPhotoTimings.mjs',import.meta.url).href);
+   await integration.run({db,accounts,decisions,providers:service.providers,o,
+    photoScenario:(fixture:unknown)=>timings.run(fixture,()=>media(o,false))});
+  }finally{Object.assign(webCredits,old);}
+ });
+ await t.test('direct photo delivery uses the bound offer, preserves one gift and avoids pricing the whole chat',async(t)=>{
+  const {webCredits}=(await import('../src/config.js')).config;
+  const previous=webCredits.enabled;
+  webCredits.enabled=true;
+  t.after(()=>{webCredits.enabled=previous;measuredQueries=null;});
+  const o=await owner(true),m=await media(o,false);
+  await db`UPDATE public.users SET entitlements_jsonb='{"free_photo_unlocks":1}' WHERE user_id=${o.userId}`;
+  const plans=t.mock.method(decisions,'webProductPlans');
+  const open=()=>service.unlock(o.userId,o.code,m.id,{client_message_id:randomUUID()});
+  const samples=[];
+  for (const operation of ['new_gift','reopen']) {
+   measuredQueries=[];
+   const start=performance.now(),receipt=await open();
+   const elapsedMs=performance.now()-start;
+   const queries:string[]=measuredQueries;
+   measuredQueries=null;
+   assert.ok('unlocked' in receipt && receipt.unlocked && receipt.photo_url?.endsWith(m.id+'.png'));
+   samples.push({operation,elapsedMs,queries:queries.length,fullPlans:plans.mock.callCount(),
+    catalogByUuid:queries.filter(q=>/FROM public\.media_catalog mc\s+WHERE LOWER\(mc\.uuid/i.test(q)).length,
+    scene:('scene_session_id' in receipt && receipt.scene_session_id===o.scene),panel:('panel_id' in receipt && receipt.panel_id===String(m.panel))});
+   plans.mock.resetCalls();
+  }
+  if(process.env.MP_PHOTO_SQL_EVIDENCE)await writeFile(process.env.MP_PHOTO_SQL_EVIDENCE,JSON.stringify(samples,null,2));
+  const [state]=await db`SELECT entitlements_jsonb->>'free_photo_unlocks' AS gifts,
+   (SELECT count(*)::int FROM app_private.credit_ledger WHERE user_id=${o.userId} AND reason='spend') AS debits
+   FROM public.users WHERE user_id=${o.userId}`;
+  assert.equal(state!.gifts,'0');assert.equal(state!.debits,0);
+  const foreign=await owner();
+  await assert.rejects(service.unlock(foreign.userId,o.code,m.id,{client_message_id:randomUUID()}),{statusCode:404});
+  await db`UPDATE public.chat_state SET active_scene_session_id=NULL WHERE chat_id=${o.chatId}`;
+  await assert.rejects(open(),{statusCode:404});
+  assert.deepEqual(samples.map(s=>[s.fullPlans,s.catalogByUuid,s.scene,s.panel]),[[0,0,true,true],[0,1,true,true]]);
+ });
+
+ await t.test('an included Web photo uses the purchased subscription or scene without another credit debit',async()=>{
+  const {webCredits}=(await import('../src/config.js')).config;
+  const old={enabled:webCredits.enabled,registrationReward:webCredits.registrationReward};
+  Object.assign(webCredits,{enabled:true,registrationReward:500});
+  try{
+   for(const [sku,price,reason] of [['test_base_video',300,'subscription'],['test_scene_unlock',100,'scene_pass']] as const){
+    const o=await owner(true),m=await media(o,false);
+    const purchase=await service.purchase(o.userId,{sku,client_message_id:randomUUID(),settlement:'credits',
+     expected_price:{amount:String(price),currency:'CRD'},...(reason==='scene_pass'?{chat_code:o.code,expected_scene_session_id:o.scene}:{})},o.identity);
+    assert.ok('purchase_id' in purchase && purchase.status==='fulfilled');
+    for(let attempt=0;attempt<2;attempt++){
+     const access=await service.unlock(o.userId,o.code,m.id,{client_message_id:randomUUID()});
+     assert.ok('unlocked' in access && access.unlocked);
+     assert.equal(access.scene_session_id,o.scene);assert.equal(access.panel_id,String(m.panel));
+     assert.ok(access.photo_url.endsWith(m.id+'.png'));
+    }
+    const [entry]=await db`SELECT count(*)::int AS debits,sum(amount)::int AS total FROM app_private.credit_ledger WHERE user_id=${o.userId} AND reason='spend'`;
+    assert.deepEqual([entry!.debits,entry!.total],[1,-price]);
+    const photos=await db`SELECT event_type FROM public.chat_messages WHERE chat_id=${o.chatId} AND payload_json->>'uuid'=${m.id} AND event_type LIKE 'media.photo.unlocked.%'`;
+    assert.deepEqual(photos.map(row=>row.event_type),['media.photo.unlocked.'+reason]);
+   }
+  }finally{Object.assign(webCredits,old);}
+ });
  const buy=async(o:Awaited<ReturnType<typeof owner>>,sku:string,extra:Record<string,unknown>={})=>{
   const result=await service.purchase(o.userId,{client_message_id:randomUUID(),chat_code:o.code,sku,provider:'test_video',...extra});
   assert.ok('purchase_id' in result);return result as {purchase_id:string};
@@ -139,37 +211,56 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   assert.equal((await service.entitlements(o.userId)).subscription_active,false);
   assert.ok(!(await repo.pendingFulfillments()).some(item=>item.purchase_id===base.purchase_id));
  });
- await t.test('Fast Skip is displayed only in Fast and both modes support durable paid and gift resets',async()=>{
+ await t.test('Fast Skip is displayed only in Fast and both modes support durable paid and gift resets',async(t)=>{
   const native=process.env.NATIVE_INGRESS_URL;
   const {createWebDeliveryTransport,WebDeliveryWorker}=await import('../src/web/delivery.js');
   if(native)assert.ok(['localhost','127.0.0.1'].includes(new URL(native).hostname),'Local native Web Ingress required');
   const transport=native?createWebDeliveryTransport({url:native,secret:'local-web-fixture-secret',allowLoopbackHttp:true,timeoutMs:15_000}):null;
   // The test drives one polling tick explicitly, after the database's microsecond insertion timestamp.
   const worker=transport?new WebDeliveryWorker({store:accounts,transport,now:()=>new Date(Date.now()+1000)}):null;
-  for(const source of ['fast','roleplay'])for(const gift of [true,false]){
-   const o=await owner();
+  const {webCredits}= (await import('../src/config.js')).config;
+  const originalCreditMode=webCredits.enabled,originalGrant=webCredits.registrationReward;
+  t.after(()=>{webCredits.enabled=originalCreditMode;webCredits.registrationReward=originalGrant;});
+  for(const source of ['fast','roleplay'])for(const form of (native&&source==='fast'?['gift','external','credits']:['gift','external'])){
+   const gift=form==='gift',credits=form==='credits';
+   webCredits.enabled=credits;
+   webCredits.registrationReward=100;
+   const o=await owner(credits);
+   const [startSnapshot]=await db`SELECT envelope FROM app_private.web_operations WHERE chat_id=${o.chatId} AND action='scene_start'`;
+   if(credits){
+    assert.ok(startSnapshot);
+    assert.equal(startSnapshot.envelope.daily_photo_limit,undefined);
+    const [authorization]=await db`SELECT app_private.authorize_daily_photo(${o.chatId},${o.scene},${randomUUID()},${randomUUID()},NULL,${startSnapshot.envelope.daily_photo_limit??null}::integer) AS access`;
+    assert.equal(authorization!.access,null);
+   }
    await db`UPDATE public.chat_scene_sessions SET scene_mode=${source} WHERE chat_id=${o.chatId} AND scene_session_id=${o.scene}`;
    await db`UPDATE public.users SET entitlements_jsonb=jsonb_set(coalesce(entitlements_jsonb,'{}'::jsonb),'{free_fast_scene_skips}',to_jsonb(${gift?1:0}::int)) WHERE user_id=${o.userId}`;
    const catalog=await service.catalog(o.userId,o.code);
    const offer=catalog.products.find(item=>item.sku==='test_fast_skip');
    assert.equal(Boolean(offer),source==='fast');
    if(offer)assert.equal(offer.free_available,gift);
-   const request={client_message_id:randomUUID(),chat_code:o.code,sku:'test_fast_skip',...(gift?{}:{provider:provider.id})};
-   const receipts=await Promise.all([service.purchase(o.userId,request),service.purchase(o.userId,request)]);
+   const request={client_message_id:randomUUID(),chat_code:o.code,sku:'test_fast_skip',...(credits?{
+    settlement:'credits' as const,expected_price:{amount:'100',currency:'CRD'},expected_scene_session_id:o.scene
+   }:gift?{}:{provider:provider.id})};
+   const receipts=await Promise.all([service.purchase(o.userId,request,o.identity),service.purchase(o.userId,request,o.identity)]);
    const [receipt,replay]=receipts;
    if('purchase_id' in receipt!){
     assert.ok('purchase_id' in replay!);
     assert.equal(receipt.purchase_id,replay.purchase_id);
-    await Promise.all([paid(receipt.purchase_id),paid(receipt.purchase_id)]);
+    if(!credits)await Promise.all([paid(receipt.purchase_id),paid(receipt.purchase_id)]);
    }else assert.deepEqual(receipt,replay);
    const operations=await db`SELECT envelope FROM app_private.web_operations WHERE chat_id=${o.chatId} AND envelope#>>'{data,entry_mode}'='fast_scene_skip'`;
    assert.equal(operations.length,1);
    const envelope=operations[0]!.envelope;
    assert.equal(envelope.scene_mode,'fast');
    assert.equal(envelope.action,'reset');
-   const [token]=await db`SELECT scene_session_id,action_kind,status FROM public.interaction_tokens WHERE token=${envelope.data.payment_token}`;
+   const [token]=await db`SELECT scene_session_id,action_kind,status,amount,currency,payment_source FROM public.interaction_tokens WHERE token=${envelope.data.payment_token}`;
    assert.equal(token!.scene_session_id,o.scene);
    assert.equal(token!.action_kind,gift?'free_fast_scene_skip':'feature_payment');
+   if(credits){
+    assert.equal(token!.payment_source,'credits');assert.equal(token!.currency,'CRD');assert.equal(token!.amount,100);
+    assert.deepEqual(await db`SELECT amount::text AS amount FROM app_private.credit_ledger WHERE user_id=${o.userId} AND reason='spend'`.then(rows=>rows.map(r=>r.amount)),['-100']);
+   }
    assert.equal((await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`)[0]!.n,gift?0:1);
    assert.equal(Number((await service.entitlements(o.userId)).balances.free_fast_scene_skips),0);
    if(worker&&transport){
@@ -202,13 +293,33 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
     const duplicateDeadline=Date.now()+15_000;
     while(await startCalls()<before+2 && Date.now()<duplicateDeadline)await new Promise(resolve=>setTimeout(resolve,150));
     assert.equal(await startCalls(),before+2,'native Ingress must execute both scene-start calls');
-    const replay=await service.purchase(o.userId,request);
+    const replay=await service.purchase(o.userId,request,o.identity);
     if('purchase_id' in receipt!){
      assert.ok('purchase_id' in replay);assert.equal(replay.purchase_id,receipt.purchase_id);
      assert.equal((await service.status(o.userId,receipt.purchase_id)).status,'fulfilled');
     }else assert.deepEqual(replay,receipt);
     assert.deepEqual(await result(),row);
-    t.diagnostic(`native ${source} + ${gift?'gift':'paid'}: 2 Ingress SQL calls, 1 Fast Skip scene, 1 receipt, 1 greeting, token fulfilled`);
+    if(credits)assert.equal((await db`SELECT count(*)::int AS n FROM app_private.credit_ledger WHERE user_id=${o.userId} AND reason='spend'`)[0]!.n,1);
+    t.diagnostic(`native ${source} + ${form}: 2 Ingress SQL calls, 1 Fast Skip scene, 1 receipt, 1 greeting, token fulfilled`);
+    if(credits && process.env.NATIVE_CREDIT_WRITER==='1'){
+     const counts=async()=>await fetch('http://127.0.0.1:55453/counts').then(r=>r.json()) as {writer:number;forbiddenTelegram:number};
+     const initial=await counts();
+     const turn=await accounts.enqueue(o.userId,o.code,'message',randomUUID(),'The trees in the park look peaceful today.',undefined,o.identity);
+     assert.equal(await worker.runOnce(),'delivered');
+     const end=Date.now()+60_000;
+     let complete=false;
+     while(Date.now()<end){
+      const [op]=await db`SELECT status FROM app_private.web_operations WHERE event_id=${turn.event_id}`;
+      if(op?.status==='completed'){complete=true;break;}
+      await new Promise(resolve=>setTimeout(resolve,250));
+     }
+     assert.ok(complete,'Writer turn is committed in the new Fast scene');
+     const visible=await accounts.history(o.userId,o.code);
+     assert.ok(visible.messages.some(m=>m.role==='assistant' && m.scene_session_id===target &&
+      /breeze|sunlight|small bird|clouds|fountain|fresh air/iu.test(m.text)),'neutral Writer response is available in Web history');
+     const final=await counts();assert.ok(final.writer>initial.writer);assert.equal(final.forbiddenTelegram,initial.forbiddenTelegram);
+     t.diagnostic(`native CRD Writer turn completed; history on the paid scene; neutral model calls ${final.writer-initial.writer}`);
+    }
    }
   }
  });
@@ -298,6 +409,18 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    unlocked.push(next);
   }
   const ready=await service.photoPanel(o.userId,o.code,anchor,unlocked.at(-1));assert.equal(ready.actions.more,false);assert.equal(ready.actions.next,true);
+  const {WebRepository}=await import('../src/modules/chats/webRepository.js');
+  const {events}=await new WebRepository(db).events(o.userId,o.code);
+  for(const id of unlocked){
+   const offerEvent=events.find(e=>e.type==='media_offer'&&e.data.media_id===id);
+   const unlockEvent=events.find(e=>e.type==='media_unlocked'&&e.data.media_id===id);
+   assert.ok(offerEvent&&unlockEvent,'both offer and successful unlock must exist, including paid regen');
+   for(const e of [offerEvent,unlockEvent]){
+    assert.equal(e.data.panel_id,String(panel));assert.equal(e.data.panel_media_id,anchor);
+    assert.equal(e.data.anchor_message_id,'t:0');assert.equal(e.data.scene_session_id,o.scene);
+   }
+   assert.equal('photo_url' in offerEvent.data,false);assert.ok(unlockEvent.data.photo_url);
+  }
   await assert.rejects(service.photoPanelAction(o.userId,o.code,anchor,{client_message_id:randomUUID(),action:'photo_regen'}),{code:'photo_unavailable'});
   const context=await common.loadMediaContext({...input,target_message_id:panel});
   const ordered=(context.unlocked_items_json as {uuid:string}[]).map(item=>item.uuid);assert.equal(ordered.length,5);
@@ -432,9 +555,104 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   }
  });
  if(process.env.MP_VIDEO_BROWSER==='1')await t.test('Chromium plays two Web deliveries through HTTP Gateway and PostgreSQL, including a retried request and refresh',async()=>{
-  const o=await owner(),m=await media(o);
+  const o=await owner();
+  await db`UPDATE public.chat_state SET current_turn_no=1,scene_turn_no=1 WHERE chat_id=${o.chatId}`;
+  await db`INSERT INTO public.chat_turns(chat_id,scene_session_id,n,scene_turn_no,message_type,user_message,assistant_text)
+   VALUES(${o.chatId},${o.scene},1,1,'text','Show the clip','Here is the photo for this turn.')`;
+  const m=await media(o);
   const browser=await import(new URL('./support/webVideoBrowser.mjs',import.meta.url).href);
   await browser.run({db,accounts,decisions,providers:service.providers,o,m});
+ });
+ await t.test('credits buy current photo, scene, discounted VideoPass and video; concrete photo gift survives',async()=>{
+  const {config}=await import('../src/config.js');
+  const saved={...config.webCredits};
+  Object.assign(config.webCredits,{enabled:true,registrationReward:5000,creditsPerRub:2});
+  try {
+   const o=await owner();
+   const [auth]=await db.unsafe("SELECT external_id FROM public.user_identities WHERE user_id=$1 AND provider='supabase'",[o.userId]);
+   const proof={auth_user_id:auth!.external_id as string,is_anonymous:false,auth_methods:['email' as const],display_name:null,locale:'en'};
+   await accounts.bootstrap(proof);
+   const m=await media(o,false);
+   const purchase=(sku:string,price:number,extra:Record<string,unknown>={})=>service.purchase(o.userId,{sku,chat_code:o.code,settlement:'credits',expected_price:{amount:String(price),currency:'CRD'},expected_scene_session_id:o.scene,client_message_id:randomUUID(),...extra},proof);
+   const balance=()=>repo.creditState(o.userId,proof);
+   const count=async()=>Number((await db.unsafe("SELECT count(*)::int AS n FROM app_private.credit_ledger WHERE user_id=$1 AND reason='spend'",[o.userId]))[0]!.n);
+   await assert.rejects(service.unlock(o.userId,o.code,m.id,{client_message_id:randomUUID()}),{code:'payment_required'});
+   await assert.rejects(purchase('test_photo_video',99,{media_id:m.id}),{code:'price_changed'});
+   await assert.rejects(purchase('test_photo_video',200,{media_id:m.id,expected_scene_session_id:'replaced'}),{code:'stale_scene'});
+   await assert.rejects(service.purchase(o.userId,{chat_code:o.code,media_id:m.id,sku:'test_photo_video',provider:provider.id,settlement:'external',client_message_id:randomUUID()},proof),{code:'credits_required'});
+   assert.equal((await balance()).balance,5000);
+   const photo=await purchase('test_photo_video',200,{media_id:m.id});
+   assert.ok('purchase_id' in photo);assert.equal(photo.status,'fulfilled');
+   assert.equal((await balance()).balance,4800);
+   const viewed=await service.unlock(o.userId,o.code,m.id,{client_message_id:randomUUID()});
+   assert.ok('unlocked' in viewed && viewed.unlocked);
+   assert.ok((await service.gallery(o.userId,o.code)).media.some(item=>item.media_id===m.id && item.unlocked));
+   const scene=await purchase('test_scene_unlock',200);assert.ok('purchase_id' in scene);assert.equal(scene.status,'fulfilled');
+   const variant=(await service.catalog(o.userId,o.code)).products.find(plan=>plan.feature_key==='video_pass');
+   assert.ok(variant);assert.equal(variant.purchase_variant,'scene_unlock_upgrade');
+   const videoOffer={expected_variant:'scene_unlock_upgrade',media_id:m.id};
+   await assert.rejects(purchase('test_video_pass',334,videoOffer),{code:'stale_video_offer'});
+   await assert.rejects(purchase('test_video_unlock',200,{media_id:m.id}),{code:'stale_video_offer'});
+   const replacement=randomUUID();
+   await db`UPDATE public.video_catalog SET status='draft' WHERE video_id=${m.vid}`;
+   await db`INSERT INTO public.video_catalog(video_id,character_i,media_signature,source_photo_uuid,storage_path,status)
+     VALUES(${replacement},1,${m.signature},${m.id},${replacement+'.mp4'},'ready')`;
+   await assert.rejects(purchase('test_video_pass',334,{...videoOffer,video_id:m.vid}),{code:'stale_video_offer'});
+   assert.equal(await count(),2);
+   const intent=randomUUID();
+   const pass=await purchase('test_video_pass',334,{...videoOffer,video_id:replacement,client_message_id:intent});
+   assert.ok('purchase_id' in pass);assert.ok(['fulfilled','fulfillment_pending'].includes(pass.status));
+   assert.ok(pass.video_delivery_id);
+   await assert.rejects(purchase('test_video_pass',334,{...videoOffer,client_message_id:intent}),{code:'idempotency_conflict'});
+   assert.equal((await balance()).balance,4266);
+   assert.equal(await count(),3);
+   const other=await accounts.createChat(o.userId,2,'roleplay',randomUUID());
+   const [chat]=await db.unsafe('SELECT chat_id FROM public.chat_state WHERE chat_code=$1',[other.chat.chat_code]);
+   const otherScene='credit-gift-'+randomUUID();
+   await db.unsafe("INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i) VALUES($1,$2,'roleplay',2)",[chat!.chat_id,otherScene]);
+   await db.unsafe('UPDATE public.chat_state SET active_scene_session_id=$2,current_turn_no=0,scene_turn_no=0 WHERE chat_id=$1',[chat!.chat_id,otherScene]);
+   const mediaId=randomUUID(),signature='fixture'+mediaId.replaceAll('-','')+'_close_sitting_dress_front';
+   await db.unsafe("INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status) VALUES(2,$1,$2,'fixture',$3,'ready')",[mediaId,signature,mediaId+'.png']);
+   await service.prepareOffer(o.userId,other.chat.chat_code,{media_id:mediaId,sku:'test_photo_video',media_signature:signature});
+   await db.unsafe("UPDATE public.users SET entitlements_jsonb=jsonb_set(coalesce(entitlements_jsonb,'{}'),'{free_photo_unlocks}','1'::jsonb) WHERE user_id=$1",[o.userId]);
+   const gift=await service.unlock(o.userId,other.chat.chat_code,mediaId,{client_message_id:randomUUID()});
+   assert.ok('unlocked' in gift&&gift.unlocked);
+   assert.equal(await count(),3);
+   const [remaining]=await db.unsafe("SELECT entitlements_jsonb->>'free_photo_unlocks' AS gifts FROM public.users WHERE user_id=$1",[o.userId]);
+   assert.equal(remaining!.gifts,'0');
+  }finally{Object.assign(config.webCredits,saved);}
+ });
+ await t.test('legacy action receipt is preserved across flags, late payment after credit spend is held for review',async()=>{
+  const {config}=await import('../src/config.js');
+  const saved={...config.webCredits};
+  try{
+   const o=await owner(),m=await media(o);
+   const legacy={sku:'test_video_unlock',media_id:m.id,video_id:m.vid,chat_code:o.code,client_message_id:randomUUID(),provider:provider.id};
+   const first=await service.purchase(o.userId,legacy);assert.ok('purchase_id' in first);
+   const row=await repo.getById(first.purchase_id);assert.ok(row);
+   Object.assign(config.webCredits,{enabled:true,registrationReward:3000});
+   const [auth]=await db.unsafe("SELECT external_id FROM public.user_identities WHERE user_id=$1 AND provider='supabase'",[o.userId]);
+   const identity={auth_user_id:auth!.external_id as string,is_anonymous:false,auth_methods:['google' as const],display_name:null,locale:'en'};
+   await accounts.bootstrap(identity);
+   const client={...legacy,client_message_id:randomUUID(),provider:undefined,settlement:'credits' as const,expected_scene_session_id:o.scene,expected_price:{amount:'100',currency:'CRD'}};
+   const retry=await service.purchase(o.userId,legacy,identity);assert.ok('purchase_id' in retry);assert.equal(retry.purchase_id,first.purchase_id);
+   await assert.rejects(service.purchase(o.userId,client,identity),{code:'purchase_pending'});
+   await service.notification(provider.id,JSON.stringify({provider:provider.id,order_id:row.purchase_id,external_payment_id:row.external_payment_id,external_invoice_id:null,
+    status:'expired',price_currency:'RUB',price_amount:'100',pay_amount:'100',paid_amount:'0',raw_status:'expired'}),undefined);
+   const video=await service.purchase(o.userId,client,identity);assert.ok('purchase_id' in video);assert.ok(video.video_delivery_id);
+   await paid(first.purchase_id);
+   const late=await service.status(o.userId,first.purchase_id);assert.equal(late.review_required,true);
+   const [count]=await db.unsafe('SELECT count(*)::int AS n FROM app_private.video_deliveries WHERE user_id=$1',[o.userId]);assert.equal(count!.n,1);
+   const base=await service.purchase(o.userId,{sku:'test_base_video',settlement:'credits',expected_price:{amount:'300',currency:'CRD'},client_message_id:randomUUID()},identity);
+   assert.ok('purchase_id' in base);assert.equal(base.status,'fulfilled');
+   const catalog=await service.catalog(o.userId);
+   const full=catalog.products.find(product=>product.sku==='test_full_video');
+   assert.ok(full?.upgrade&&'credit_price' in full && full.credit_price);
+   const upgrade={sku:'test_full_video',settlement:'credits' as const,expected_price:{amount:String(full.credit_price),currency:'CRD'},client_message_id:randomUUID(),subscription_change:'upgrade' as const};
+   const receipt=await service.purchase(o.userId,upgrade,identity);assert.ok('purchase_id' in receipt);assert.equal(receipt.status,'fulfilled');
+   const rights=await service.entitlements(o.userId,identity);assert.equal(rights.full_active,true);
+   assert.equal((await repo.creditState(o.userId,identity)).balance,3000-100-300-full.credit_price);
+  }finally{Object.assign(config.webCredits,saved);}
  });
  await t.test('paid scene upgrade freezes its independent RUB quote across retry, config and scene changes',async()=>{
   const o=await owner();await media(o);

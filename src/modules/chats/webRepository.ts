@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sql } from '../../db.js';
 import { config } from '../../config.js';
 import { MediaCatalogRepository } from '../media/catalogRepository.js';
+import { hydratePhotoEvents } from '../media/webMediaRepository.js';
 import { iso, WEB_HISTORY_CTE, WEB_SUMMARY_HISTORY_CTE, decodeHistoryCursor, encodeHistoryCursor, mapHistoryMessage } from '../../web/history.js';
 import type { WebDeliveryStore } from '../../web/delivery.js';
 import {eventSchema,quickRepliesSchema,parseStored} from '../../web/contracts.js';
@@ -100,7 +101,8 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    const admitted=await admitMessage(db,userId,Number(c.chat_id),'web',eventId,config.BUSINESS_TIME_ZONE,webMessageLimit(identity,limits));
    if(!admitted.allowed)throw new WebError(429,'turn_limit',webMessageQuota(identity,admitted.turnsToday,limits));
   }
-  const envelope:WebDeliveryEvent={event_id:eventId,user_id:userId,chat_id:Number(c.chat_id),character_i:Number(c.character_i),scene_mode:mode,source:'web',action,data,...(['scene_start','reset'].includes(action)?{daily_photo_limit:config.DAILY_FREE_LIMITS_JSON.photos}:{})};
+  const includeDailyPhotos=!config.webCredits.enabled && (action==='scene_start'||action==='reset');
+  const envelope:WebDeliveryEvent={event_id:eventId,user_id:userId,chat_id:Number(c.chat_id),character_i:Number(c.character_i),scene_mode:mode,source:'web',action,data,...(includeDailyPhotos?{daily_photo_limit:config.DAILY_FREE_LIMITS_JSON.photos}:{})};
   const r=(await rows(db,`INSERT INTO app_private.web_operations(event_id,user_id,chat_id,client_message_id,action,fingerprint,envelope) VALUES($1,$2,$3,$4,$5,$6,$7::text::jsonb) RETURNING *`,[eventId,userId,c.chat_id,clientId,action,fingerprint,JSON.stringify(envelope)]))[0]!;
   await rows(db,`INSERT INTO app_private.web_activity(chat_id,last_web_at) VALUES($1,now()) ON CONFLICT(chat_id) DO UPDATE SET last_web_at=EXCLUDED.last_web_at`,[c.chat_id]);
   return operation(r,c.chat_code);
@@ -152,7 +154,9 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    let expected=BigInt(after)+1n;
    for(const event of events){if(BigInt(event.cursor)!==expected)throw new WebError(409,'event_cursor_gap');expected=BigInt(event.cursor)+1n;}
    const operations=operationIds.length?await tx.unsafe<Row[]>('SELECT event_id,client_message_id,status,action,error_code FROM app_private.web_operations WHERE user_id=$1 AND chat_id=$2 AND event_id=ANY($3::uuid[])',[userId,c.chat_id,operationIds]):[];
-   return {events:events.map(event=>parseStored(eventSchema,{...event,created_at:iso(event.created_at)!})),cursor:events.at(-1)?.cursor??after,operations:operations.map(row=>operation(row,code))};
+   const parsed=events.map(event=>parseStored(eventSchema,{...event,created_at:iso(event.created_at)!}));
+   const hydrated=await hydratePhotoEvents(tx as unknown as typeof sql,userId,c.chat_id,Number(c.character_i),parsed);
+   return {events:hydrated,cursor:events.at(-1)?.cursor??after,operations:operations.map(row=>operation(row,code))};
   });
  }
  async continuation(userId:string,code:string){

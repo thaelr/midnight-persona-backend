@@ -174,14 +174,14 @@ export async function redeemFreeSceneUnlock(query: QueryClient, token: string | 
   }
 
 export async function redeemFreePhotoUnlock(query: QueryClient, token: string | null,
-    chatId: number | null,
+    chatId: number | null, dailyLimit=config.DAILY_FREE_LIMITS_JSON.photos,
   ): Promise<RedeemFreeActionResult | null> {
     const rows = await query<RedeemFreeActionResult[]>`
       SELECT *
       FROM public.media_redeem_free_photo_unlock(
         ${token}::text,
         ${chatId}::bigint,
-        ${config.DAILY_FREE_LIMITS_JSON.photos}::integer
+        ${dailyLimit}::integer
       )
     `;
 

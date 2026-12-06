@@ -1,7 +1,9 @@
+import {photoPrice} from '../products/creditPricing.js';
 import {createHash} from 'node:crypto';
 import {sql} from '../../db.js';
 import {MediaCatalogRepository} from './catalogRepository.js';
 import {MediaEventRepository} from './mediaEventRepository.js';
+import {publishPhotoOffer} from './webMediaRepository.js';
 import { calculateMediaPriceRequired } from '../access/actionEligibility.js';
 import { normalizeUnlockedItems, normalizeNextUnseen, selectNavigatedPhoto } from './mediaAction.js';
 import type {WebProductPlan} from '../../web/commerceTypes.js';
@@ -45,19 +47,19 @@ export class WebPhotoPanels {
    if(input.action==='photo_regen'){
     if(!state.active)throw new WebError(409,'stale_scene');
     if(!state.next)throw new WebError(409,'photo_unavailable');
-    const required=calculateMediaPriceRequired({subscription_active:state.context.subscription_active,scene_access_active:state.context.scene_access_active,free_photos_today:(state.context.free_photos_today??0)+(state.context.pending_free_photos??0),base_price_xtr:state.plan.amount_xtr});
-    const conditions={price:required===0?{amount:'0',currency:'RUB'}:state.plan.amount_rub==null?null:{amount:String(state.plan.amount_rub),currency:'RUB'},price_required:required};
+    const required=calculateMediaPriceRequired({source:'web',subscription_active:state.context.subscription_active,scene_access_active:state.context.scene_access_active,free_photos_today:(state.context.free_photos_today??0)+(state.context.pending_free_photos??0),base_price_xtr:state.plan.amount_xtr});
+    const conditions={price:photoPrice(required,state.plan.amount_rub),price_required:required};
     // The immutable panel and scene survive browsing. No catalog choice or URL
     // comes from the caller; the existing unlock/payment route grants access.
-    const [offer]=await rows(tx,"INSERT INTO app_private.web_media_offers(user_id,chat_id,scene_session_id,media_id,sku,media_signature,panel_id,turn_no,scene_turn_no,conditions) VALUES($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10::text::jsonb) ON CONFLICT(chat_id,scene_session_id,media_id) DO UPDATE SET conditions=EXCLUDED.conditions RETURNING media_id::text,sku,panel_id",[userId,state.chat.chat_id,state.panel.scene_session_id,state.next.uuid,state.panel.sku,state.panel.media_signature,state.panel.panel_id,state.panel.turn_no,state.panel.scene_turn_no,JSON.stringify(conditions)]);
+    const [offer]=await rows(tx,"INSERT INTO app_private.web_media_offers(user_id,chat_id,scene_session_id,media_id,sku,media_signature,panel_id,turn_no,scene_turn_no,conditions) VALUES($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10::text::jsonb) ON CONFLICT(chat_id,scene_session_id,media_id) DO UPDATE SET conditions=EXCLUDED.conditions RETURNING user_id,chat_id,scene_session_id,media_id::text,sku,panel_id,conditions",[userId,state.chat.chat_id,state.panel.scene_session_id,state.next.uuid,state.panel.sku,state.panel.media_signature,state.panel.panel_id,state.panel.turn_no,state.panel.scene_turn_no,JSON.stringify(conditions)]);
     if(String(offer!.panel_id)!==String(state.panel.panel_id))throw new WebError(409,'media_panel_conflict');
     result={...result,offer:{media_id:offer!.media_id,sku:offer!.sku,conditions}};
-    await rows(tx,"SELECT app_private.web_publish($1,'media_offer',$2::text::jsonb)",[state.chat.chat_id,JSON.stringify({...result.offer,...conditions,media_kind:'photo',scene_session_id:state.panel.scene_session_id,panel_media_id:anchor})]);
+    await publishPhotoOffer(tx,offer!);
    }else{
     const selected=selectNavigatedPhoto(state.items,state.input.current_uuid,input.action);if(!selected)throw new WebError(404,'media_not_unlocked');
     result={...result,position:state.items.findIndex(item=>item.uuid===selected.uuid)+1,media_id:selected.uuid,photo_url:selected.photo_url,unlocked:true};
     await rows(tx,"SELECT set_config('app_private.media_source','web',true)");
-    const required=calculateMediaPriceRequired({subscription_active:state.context.subscription_active,scene_access_active:state.context.scene_access_active,free_photos_today:(state.context.free_photos_today??0)+(state.context.pending_free_photos??0),base_price_xtr:state.plan.amount_xtr});
+    const required=calculateMediaPriceRequired({source:'web',subscription_active:state.context.subscription_active,scene_access_active:state.context.scene_access_active,free_photos_today:(state.context.free_photos_today??0)+(state.context.pending_free_photos??0),base_price_xtr:state.plan.amount_xtr});
     await state.events.storePhotoEvent({...state.input,event_type:'media.photo.viewed.nav',uuid:selected.uuid,panel_message_id:Number(state.panel.panel_id),price_xtr:0,access_mode:'nav',action_kind:input.action,fulfillment_invoice_token:null,next_invoice_token:null,next_invoice_link:null,price_required:required});
    }
    await rows(tx,"INSERT INTO public.interaction_tokens(token,kind,chat_id,scene_session_id,turn_no,action_kind,status,payload_json) VALUES($1,'button_callback',$2,$3,$4,$5,'fulfilled',$6::text::jsonb)",[token,state.chat.chat_id,state.panel.scene_session_id,state.panel.turn_no,input.action,JSON.stringify({source:'web',fingerprint,response:result})]);

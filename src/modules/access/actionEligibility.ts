@@ -24,12 +24,13 @@ export function hasVideoGift(feature: string, state: {
 export function calculateMediaPriceRequired(input: {
   subscription_active: boolean;
   scene_access_active?: boolean;
+  source?: string;
   free_photos_today: number;
   base_price_xtr: number;
 }): number {
   return hasSceneAccess(input)
     ? 0
-    : input.free_photos_today < config.DAILY_FREE_LIMITS_JSON.photos
+    : !(input.source==='web' && config.webCredits.enabled) && input.free_photos_today < config.DAILY_FREE_LIMITS_JSON.photos
       ? 0
       : input.base_price_xtr;
 }

@@ -32,7 +32,8 @@ export type WebCommerceContext = {
 };
 export type WebCommerceQuote = Omit<WebCommerceContext,'chat_id'|'chat_code'|'character_i'> & {
  chat_id:number|null;chat_code:string|null;character_i:number|null;
- sku:string; title:string; description:string; kind:'subscription'|'photo'|'feature';
+ sku:string; title:string; description:string; kind:'subscription'|'photo'|'feature'|'credit_topup';
+ settlement?:'credits'|'external'; environment?:'sandbox'|'live';
  amount:string; currency:string; amount_xtr:number|null; subscription_days?:number;
  feature_key?:string; media_id?:string; media_signature?:string; panel_id?:number; video_id?:string;
  requested_photo_uuid?:string;source_photo_uuid?:string;video_media_signature?:string;

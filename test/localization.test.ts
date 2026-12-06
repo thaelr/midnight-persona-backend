@@ -164,12 +164,12 @@ test("bounded localization cache evicts old arbitrary namespaces", async () => {
   assert.deepEqual(store.calls, ["ru:one", "ru:two", "ru:one"]);
 });
 
-test("NOWPayments is admitted by the EN Web policy while Telegram keeps its existing providers", async () => {
+test("exact Web locale lists may opt in to PaymentWings while Telegram remains Stars-only", async () => {
   const service = new LocalizationService(new MemoryStore({
-    "en:payment_methods": { telegram: ["nowpayments", "stars"], web: ["stars", "nowpayments", "nowpayments"] },
+    "en:payment_methods": { telegram: ["paymentwings", "nowpayments", "stars"], web: ["stars", "paymentwings", "nowpayments", "paymentwings"] },
     "ru:payment_methods": { telegram: ["sbp", "stars"], web: ["sbp"] },
   }), testTelegramRuntimeSettings);
-  assert.deepEqual(await service.getPaymentMethods("en", "web"), ["nowpayments"]);
+  assert.deepEqual(await service.getPaymentMethods("en", "web"), ["paymentwings", "nowpayments"]);
   assert.deepEqual(await service.getPaymentMethods("en", "telegram"), ["stars"]);
   assert.deepEqual(await service.getPaymentMethods("ru", "web"), ["sbp"]);
 });

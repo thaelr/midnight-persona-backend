@@ -122,6 +122,30 @@ test("SbpPaymentAdapter sends Platega transaction/process request and maps respo
   }
 });
 
+test("Platega merchant lookup reads payment facts from the authenticated response", async () => {
+  const adapter = new SbpPaymentAdapter();
+  const original = globalThis.fetch;
+  const details = { id: "txn-24", status: "CONFIRMED", paymentDetails: { amount: 305, currency: "RUB" },
+    mechantId: config.SBP_MERCHANT_ID, paymentMethod: "SBPQR", payload: "attempt-24" };
+  let payload: unknown = details;
+  globalThis.fetch = async (url, options) => {
+    assert.equal(String(url), config.SBP_API_BASE_URL + "/transaction/txn-24");
+    assert.equal(options?.redirect, "error");
+    assert.equal(new Headers(options?.headers).get("x-merchantid"),config.SBP_MERCHANT_ID);
+    return new Response(JSON.stringify(payload), {status:200});
+  };
+  try {
+    assert.deepEqual(await adapter.getTransactionDetails("txn-24"),{ id: "txn-24", status: "CONFIRMED", amount: "305", currency:"RUB", attempt:"attempt-24" });
+    for (const change of [{ mechantId: "other" }, { id: "another-txn" }, { paymentMethod:"OTHER" },
+      { paymentDetails: { amount:305,currency:"USD" } }, { paymentDetails: {} }]) {
+      payload={...details,...change};
+      assert.equal(await adapter.getTransactionDetails("txn-24"),null);
+    }
+    payload={status:"CONFIRMED"};
+    assert.equal(await adapter.getTransactionDetails("txn-24"),null);
+  } finally { globalThis.fetch=original; }
+});
+
 test("SBP status requests also reject redirects", async (t) => {
   const request = t.mock.method(globalThis, "fetch", async (_input: unknown, init?: RequestInit) => {
     assert.equal(init?.redirect, "error");
