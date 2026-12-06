@@ -6322,6 +6322,9 @@
           "subscription_days": {
             "type": "integer"
           },
+          "duration_days": {
+            "type": "integer"
+          },
           "feature_key": {
             "type": "string"
           },

@@ -103,7 +103,7 @@ export class WebCommerceService {
     sku:p.sku,kind:p.kind,title:p.title,description:p.description,
     price:rub.amount==null?null:{amount:String(rub.amount),currency:'RUB'},
     original_price:rub.originalAmount==null?null:{amount:String(rub.originalAmount),currency:'RUB'},promo_key:rub.promoKey,
-    subscription_days:p.subscription_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,
+    subscription_days:p.subscription_days,duration_days:p.duration_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,
     purchase_variant:p.purchase_variant,scene_session_id:p.scene_session_id??(p.kind!=='subscription'?context?.scene_session_id??undefined:undefined),
     discount_percent:p.discount_percent,requires_chat:p.kind!=='subscription',
     upgrade:upgrade&&Number(upgrade.amount_rub)>0
