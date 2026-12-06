@@ -1,18 +1,19 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installTestEnv } from "./testEnv.js";
 
 process.env.NODE_ENV = "test";
 installTestEnv();
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON = JSON.stringify([{
+setMediaPlanFixture('subscriptions',[{
   sku: "payment_plan_1", days: 7, amount_xtr: 100,
   title: "text", description: "text", label: "text", button_text: "text",
 }]);
-process.env.MEDIA_PHOTO_PLANS_JSON = JSON.stringify([{
+setMediaPlanFixture('photos',[{
   sku: "payment_media_1", amount_xtr: 10,
   title: "text", description: "text", label: "text", button_text: "text",
 }]);
-process.env.MEDIA_ACTION_PLANS_JSON = JSON.stringify([{
+setMediaPlanFixture('actions',[{
   sku: "payment_action_1", feature_key: "scene_unlock", amount_xtr: 50,
   title: "text", description: "text", label: "text", button_text: "text",
 }]);

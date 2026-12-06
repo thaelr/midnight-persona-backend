@@ -1,3 +1,4 @@
+import {creditPackageFixture,setMediaPlanFixture} from './support/commerceConfig.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash,createHmac,randomInt,randomUUID} from 'node:crypto';
@@ -11,12 +12,12 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
  const url=process.env.TEST_DATABASE_URL;
  assert.ok(url && ['127.0.0.1','localhost'].includes(new URL(url).hostname) && new URL(url).pathname.endsWith('_test'));
  installTestEnv();
- Object.assign(process.env,{DATABASE_URL:url,WEB_CREDITS_ENABLED:'true',WEB_CREDIT_USD_UNIT_MINOR:'1',WEB_CREDIT_BONUS_PERCENT:'10',
-  WEB_CREDIT_TOPUP_PROVIDERS:'nowpayments,sbp,paymentwings',WEB_CREDIT_TOPUP_MAX:'10000',WEB_CREDIT_REGISTRATION_REWARD:'50'});
- const invoice={title:'Test item',description:'Synthetic item',label:'Test',button_text:'Buy',amount_xtr:10,amount_rub:70};
- process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...invoice,sku:'credit_test_base',days:7},{...invoice,sku:'credit_test_other',amount_rub:60,days:7}]);
- process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{...invoice,sku:'credit_test_photo'}]);
- process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...invoice,sku:'credit_test_scene',feature_key:'scene_unlock'}]);
+ Object.assign(process.env,{DATABASE_URL:url,WEB_CREDITS_ENABLED:'true',WEB_CREDIT_TOPUP_PROVIDERS:'nowpayments,sbp,paymentwings',
+  WEB_CREDIT_PACKAGES_JSON:JSON.stringify({...creditPackageFixture,max_base:10000})});
+ const invoice={title:'Test item',description:'Synthetic item',label:'Test',button_text:'Buy',amount_xtr:10,amount_rub:99,amount_crd:70};
+ setMediaPlanFixture('subscriptions',[{...invoice,sku:'credit_test_base',days:7},{...invoice,sku:'credit_test_other',amount_rub:null,amount_crd:60,days:7}]);
+ setMediaPlanFixture('photos',[{...invoice,sku:'credit_test_photo'}]);
+ setMediaPlanFixture('actions',[{...invoice,sku:'credit_test_scene',feature_key:'scene_unlock'}]);
  const [{WebRepository},{WebCommerceRepository},{WebCommerceService},{MediaCommerceDecisionService},{MediaCommerceRepository},{PaymentProviderRegistry},
   {NowPaymentsProvider,canonicalNowPaymentsJson},{registerWebCommerceRoutes},{config}]=await Promise.all([
   import('../src/modules/chats/webRepository.js'),import('../src/modules/commerce/webPurchaseRepository.js'),import('../src/web/commerce.js'),
@@ -75,8 +76,11 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
  };
  const request=(key:string,body:unknown)=>http('/web/commerce/purchases',key,body);
  const ent=(key:string)=>http('/web/commerce/entitlements',key);
- const topup=(base:number,client=randomUUID())=>({sku:'credit_topup',client_message_id:client,provider:'nowpayments',settlement:'external',
-  topup_credits:base,expected_price:{amount:(base/100).toFixed(2),currency:'USD'},expected_bonus_credits:Math.floor(base/10)});
+ const topup=(base:number,client=randomUUID())=>{
+  const pack=creditPackageFixture.packages.find(item=>item.credits===base);
+  return {sku:'credit_topup',client_message_id:client,provider:'nowpayments',settlement:'external',
+    topup_credits:base,expected_price:{amount:((pack?.USD??base)/100).toFixed(2),currency:'USD'},expected_bonus_credits:pack?.bonus??0};
+ };
  const invoiceEvent=async(order:string)=>{
   const p=await repo.getById(order);assert.ok(p?.external_invoice_id);
   return {invoice_id:p.external_invoice_id,payment_id:String(randomInt(1000000000,1999999999)),order_id:order,
@@ -126,7 +130,7 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
    const user=verified.data.user_id;owners.add(user);
    if(method==='email')assert.equal(user,guest.data.user_id);
    const initial=await ledger(user);
-   assert.deepEqual(initial,{entries:1,grants:1,balance:50});
+   assert.deepEqual(initial,{entries:1,grants:1,balance:200});
    for(const replay of await Promise.all([bootstrap(profile),bootstrap(profile)])){
     assert.equal(replay.status,200);assert.equal(replay.data.user_id,user);
    }
@@ -142,11 +146,17 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   assert.equal((await request(guest.key,topup(100))).data.error,'registration_required');
   assert.equal((await request(guest.key,spend())).data.error,'registration_required');
   await Promise.all([accounts.bootstrap(owner.id),accounts.bootstrap({...owner.id,auth_methods:['google']})]);
-  assert.equal((await ent(owner.key)).data.credit_balance,50);
+  assert.equal((await ent(owner.key)).data.credit_balance,200);
   const catalog=await http('/web/commerce/catalog',owner.key);assertWebContract('Catalog',catalog.data);
   assert.equal(catalog.data.credit_topup.min_base,100);
-  assert.equal((await request(owner.key,spend())).status,402);
-  assert.deepEqual((await request(owner.key,spend())).data.details,{required:70,current:50,shortfall:20});
+  const plan=config.MEDIA_SUBSCRIPTION_PLANS_JSON.find(plan=>plan.sku==='credit_test_base')!;
+  const old=plan.amount_crd;
+  try{
+   plan.amount_crd=230;
+   const shortfall=await request(owner.key,spend(plan.sku,230));
+   assert.equal(shortfall.status,402);
+   assert.deepEqual(shortfall.data.details,{required:230,current:200,shortfall:30});
+  }finally{plan.amount_crd=old;}
  });
  await t.test('first verified bootstrap after enable rewards an existing owner once',async()=>{
   const settings=config.webCredits, original=settings.registrationReward;
@@ -188,21 +198,20 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   assert.notEqual(explicit.data.purchase_id,checkout.purchase_id);
   const paid=await ipn(await invoiceEvent(checkout.purchase_id));
   assert.equal(paid.status,200);assert.equal(paid.data.status,'fulfilled');
-  assert.equal((await ent(user.key)).data.credit_balance,160);
+  assert.equal((await ent(user.key)).data.credit_balance,300);
  });
  await t.test('stale action price under account lock is rejected before debit',async()=>{
   const {buildWebQuote,purchaseFingerprint}=await import('../src/modules/commerce/webPurchases.js');
   const input={sku:'credit_test_base',client_message_id:randomUUID(),settlement:'credits' as const,expected_price:{amount:'70',currency:'CRD'}};
   const quote=await buildWebQuote(repo,(_user,chat)=>decisions.webProductPlans(chat),owner.user,input);
-  quote.currency='CRD';quote.settlement='credits';quote.payload={...quote.payload,original_quote_rub:70};
   const plan=config.MEDIA_SUBSCRIPTION_PLANS_JSON.find(p=>p.sku===input.sku)!;
-  const old=plan.amount_rub;
+  const old=plan.amount_crd;
   try {
-   plan.amount_rub=40;
+   plan.amount_crd=40;
    await assert.rejects(repo.createOrGet(owner.user,input.client_message_id,purchaseFingerprint(input,quote),quote,'credits',owner.id),{code:'price_changed'});
    assert.equal(await repo.findByClient(owner.user,input.client_message_id),null);
-   assert.equal((await ent(owner.key)).data.credit_balance,50);
-  }finally{plan.amount_rub=old;}
+   assert.equal((await ent(owner.key)).data.credit_balance,200);
+  }finally{plan.amount_crd=old;}
  });
  await t.test('exact fiat quote, independent orders, signed full payment, frozen bonus and receipt replay',async()=>{
   const maximum=await request(owner.key,topup(10000));
@@ -214,14 +223,14 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   for(const bad of [0,99,10001,2.5]) assert.equal((await request(owner.key,topup(bad))).status,400);
   assert.equal((await request(owner.key,{...topup(499),provider:'constructor'})).status,400);
   assert.equal((await request(owner.key,{...topup(499),expected_bonus_credits:50})).data.error,'price_changed');
-  const input=topup(499);
+  const input=topup(500);
   const first=await request(owner.key,input);
   assert.equal(first.status,202,JSON.stringify(first));assert.equal(first.data.status,'pending');
-  assert.equal(first.data.price.amount,'4.99');assert.equal(first.data.base_credits,499);assert.equal(first.data.bonus_credits,49);
+  assert.equal(first.data.price.amount,'4.99');assert.equal(first.data.base_credits,500);assert.equal(first.data.bonus_credits,50);
   const order=first.data.purchase_id;
   assert.equal((await request(owner.key,input)).data.purchase_id,order);
-  assert.equal((await request(owner.key,{...input,topup_credits:500})).status,409);
-  const another=await request(owner.key,topup(499));assert.notEqual(another.data.purchase_id,order);assert.equal(creates-before,2);
+  assert.equal((await request(owner.key,{...input,topup_credits:499})).status,409);
+  const another=await request(owner.key,topup(500));assert.notEqual(another.data.purchase_id,order);assert.equal(creates-before,2);
   assert.equal((await http('/web/commerce/purchases/'+order,guest.key)).status,404);
   const facts=await invoiceEvent(order);
   for (const mismatch of [{price_amount:'4.98'},{price_currency:'eur'},{invoice_id:'999000000'},{order_id:another.data.purchase_id}]) {
@@ -234,24 +243,44 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   const signature=createHmac('sha512',secret).update(canonicalNowPaymentsJson(facts)).digest('hex');
   await assert.rejects(notification(repo,new PaymentProviderRegistry([alternate]),provider.id,JSON.stringify(facts),signature),{code:'provider_environment_mismatch'});
   for(const payment_status of ['partially_paid','expired'])assert.equal((await ipn({...facts,payment_status})).status,200);
-  assert.equal((await ent(owner.key)).data.credit_balance,50);
-  config.webCredits.enabled=false;
-  try { for(const event of await Promise.all([ipn(facts),ipn(facts)]))assert.equal(event.status,200,JSON.stringify(event)); }
-  finally {config.webCredits.enabled=true;}
-  assert.equal((await ent(owner.key)).data.credit_balance,598);
+  assert.equal((await ent(owner.key)).data.credit_balance,200);
+  const savedPackages=config.webCredits.packages;
+  config.webCredits.packages=savedPackages.map(pack=>pack.credits===500?{...pack,USD:475,bonus:60}:pack);
+  try {
+   const retry=await request(owner.key,input);
+   assert.equal(retry.data.purchase_id,order);
+   assert.deepEqual([retry.data.price.amount,retry.data.bonus_credits],['4.99',50]);
+   const providerCalls=creates;
+   const staleInput=topup(500);
+   const stale=await request(owner.key,staleInput);
+   assert.equal(stale.data.error,'price_changed');
+   assert.equal(creates,providerCalls);
+   assert.equal(await repo.findByClient(owner.user,staleInput.client_message_id),null);
+   config.webCredits.enabled=false;
+   for(const event of await Promise.all([ipn(facts),ipn(facts)]))assert.equal(event.status,200,JSON.stringify(event));
+  }finally{config.webCredits.enabled=true;config.webCredits.packages=savedPackages;}
+  assert.equal((await ent(owner.key)).data.credit_balance,750);
   assert.equal((await http('/web/commerce/purchases/'+order,owner.key)).data.status,'fulfilled');
   const token=await db.unsafe('SELECT t.amount,t.currency,t.status FROM public.interaction_tokens t JOIN app_private.web_purchases p ON p.payment_token=t.token WHERE purchase_id=$1',[order]);
   assert.deepEqual([token[0]!.amount,token[0]!.currency,token[0]!.status],[499,'USD','fulfilled']);
-  const purchase=spend();const paid=await request(owner.key,purchase);
-  assert.equal(paid.data.status,'fulfilled',JSON.stringify(paid));assert.equal(paid.data.checkout_url,null);
-  assert.equal((await request(owner.key,purchase)).data.purchase_id,paid.data.purchase_id);
-  assert.equal((await ent(owner.key)).data.credit_balance,528);
+  const plan=config.MEDIA_SUBSCRIPTION_PLANS_JSON.find(plan=>plan.sku==='credit_test_base')!;
+  const old=plan.amount_crd;
+  // Spend more than the registration grant so a refund cannot reclaim the full top-up.
+  plan.amount_crd=230;
+  const purchase=spend(plan.sku,230);
+  try {
+   const paid=await request(owner.key,purchase);
+   assert.equal(paid.data.status,'fulfilled',JSON.stringify(paid));assert.equal(paid.data.checkout_url,null);
+   plan.amount_crd=250;
+   assert.equal((await request(owner.key,purchase)).data.purchase_id,paid.data.purchase_id);
+  }finally{plan.amount_crd=old;}
+  assert.equal((await ent(owner.key)).data.credit_balance,520);
   const refund={...facts,payment_status:'refunded'};
   assert.equal((await ipn(refund)).status,200);
   assert.equal((await ipn(facts)).status,200);
   assert.equal((await ent(owner.key)).data.credit_hold,true);
   assert.equal((await request(owner.key,spend())).status,409);
-  assert.equal((await ent(owner.key)).data.credit_balance,528);
+  assert.equal((await ent(owner.key)).data.credit_balance,520);
  });
  await t.test('PaymentWings observation stays pending; authentic Platega callback settles a bound RUB order',async()=>{
   const user=await setup();
@@ -262,13 +291,13 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
    signature:createHash('md5').update(txn+'|'+timestamp+'|test-hook').digest('hex')});
   assert.equal(observed.status,200,JSON.stringify(observed));assert.equal(observed.data.status,'pending');
   assert.equal((await http('/web/commerce/purchases/'+payment.purchase_id,user.key)).data.review_required,true);
-  assert.equal((await ent(user.key)).data.credit_balance,50);
-  const rub=await request(user.key,{...topup(100),provider:'sbp',expected_price:{amount:'100',currency:'RUB'}});
+  assert.equal((await ent(user.key)).data.credit_balance,200);
+  const rub=await request(user.key,{...topup(101),provider:'sbp',expected_price:{amount:'81',currency:'RUB'}});
   const order=await repo.getById(rub.data.purchase_id);assert.ok(order?.external_payment_id);
   const callback=async(status:string)=>fetch(address+'/web/commerce/sbp/webhook',{method:'POST',headers:{'content-type':'application/json','x-merchantid':'fixture-merchant','x-secret':'fixture-secret'},
-    body:JSON.stringify({status,id:order.external_payment_id,payload:order.payment_token,amount:100,currency:'RUB',paymentMethod:2})});
+    body:JSON.stringify({status,id:order.external_payment_id,payload:order.payment_token,amount:81,currency:'RUB',paymentMethod:2})});
   for(const state of ['PENDING','CONFIRMED','CONFIRMED'])assert.equal((await callback(state)).status,200);
-  assert.equal((await ent(user.key)).data.credit_balance,160);
+  assert.equal((await ent(user.key)).data.credit_balance,301);
   assert.equal((await callback('DISPUTED')).status,200);
   assert.equal((await ent(user.key)).data.credit_hold,true);
   assert.equal((await callback('CONFIRMED')).status,200);assert.equal((await ent(user.key)).data.credit_hold,true);
@@ -294,7 +323,7 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
    const refund={...facts,payment_status:'refunded'};
    assert.equal((await ipn(refund)).status,200);assert.equal((await ipn(refund)).status,200);
    assert.equal((await ipn(facts)).status,200);
-   assert.equal((await ent(user.key)).data.credit_balance,50);
+   assert.equal((await ent(user.key)).data.credit_balance,200);
   }
  });
 });

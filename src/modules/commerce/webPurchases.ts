@@ -2,11 +2,12 @@ import {createHash} from 'node:crypto';
 import {config} from '../../config.js';
 import {WebError,type WebIdentity} from '../../web/types.js';
 import {verifiedMethods} from '../accounts/verifiedIdentity.js';
-import {creditPrice,creditTopupSku,topupQuote,topupProviders,type Money} from '../products/creditPricing.js';
+import {creditTopupSku,topupQuote,topupProviders,type Money} from '../products/creditPricing.js';
 import {compareDecimals,normalizeDecimal} from '../../payments/providers.js';
 import type {WebCommerceRepository} from './webPurchaseRepository.js';
 import type {WebProductPlan,WebPurchase,WebCommerceQuote} from '../../web/commerceTypes.js';
 import {PaymentProviderRegistry,ProviderError,type PaymentProvider,type ProviderCreateInput,type ProviderPayment} from '../../payments/providers.js';
+import {webProductPrice} from '../products/webProductPlans.js';
 import {hasVideoAccess} from '../access/actionEligibility.js';
 import {baseConflictsWithFull,eligibleWebUpgrade} from '../access/webUpgradeEligibility.js';
 import type {PublicPurchase} from '../../web/commercePresentation.js';
@@ -17,7 +18,7 @@ export function requiresPurchaseReview(reason:string|null):boolean {
 
 export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew';settlement?:'credits'|'external';topup_credits?:number;expected_price?:Money;expected_bonus_credits?:number;expected_scene_session_id?:string;expected_variant?:string};
 
-export async function buildWebQuote(repository:WebCommerceRepository,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,userId:string,input:{chat_code?:string;sku:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew'}):Promise<WebCommerceQuote>{
+export async function buildWebQuote(repository:WebCommerceRepository,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,userId:string,input:{chat_code?:string;sku:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew';settlement?:'credits'|'external'}):Promise<WebCommerceQuote>{
   const context=input.chat_code?await repository.getContext(userId,input.chat_code):{chat_id:null,chat_code:null,character_i:null,scene_session_id:null,turn_no:0,scene_turn_no:null,scene_mode:null};
   if (!input.chat_code && config.MEDIA_ACTION_PLANS_JSON.some(item=>item.sku===input.sku && item.feature_key==='video_pass')) throw new WebError(400,'chat_required');
   const plan=(await plans(userId,context.chat_id)).find(x=>x.sku===input.sku);
@@ -27,8 +28,15 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
   const videoFeature=plan.feature_key==='video_unlock'||plan.feature_key==='video_pass';
   if(input.video_id&&(!videoFeature||!input.media_id))throw new WebError(400,'unexpected_video_id');
   if((videoFeature||plan.subscription_tier==='full')&&!config.MEDIA_VIDEO_ENABLED)throw new WebError(409,'video_disabled');
-  if(plan.amount_rub==null&&plan.kind==='subscription')throw new WebError(409,'web_price_unavailable');
-  const quote:WebCommerceQuote={...context,sku:plan.sku,kind:plan.kind,title:plan.title,description:plan.description,amount:plan.amount_rub==null?'0':String(plan.amount_rub),currency:'RUB',amount_xtr:plan.amount_xtr,subscription_days:plan.subscription_days,feature_key:plan.feature_key,payload:{promo_key:plan.promo_key,original_amount_rub:plan.original_amount_rub,web_price_available:plan.amount_rub!=null}};
+  const currency=input.settlement==='credits'?'CRD':'RUB';
+  const price=webProductPrice(plan,currency);
+  if(price.amount==null&&plan.kind==='subscription')throw new WebError(409,'web_price_unavailable');
+  const quote:WebCommerceQuote={...context,sku:plan.sku,kind:plan.kind,title:plan.title,description:plan.description,
+    amount:String(price.amount??0),currency,...(input.settlement?{settlement:input.settlement}:{}),
+    amount_xtr:plan.amount_xtr,subscription_days:plan.subscription_days,
+    feature_key:plan.feature_key,payload:{promo_key:price.promoKey,
+      ...(currency==='RUB'?{original_amount_rub:price.originalAmount}:{original_amount_crd:price.originalAmount}),
+      web_price_available:price.amount!=null}};
   if(plan.feature_key==='video_pass'||plan.feature_key==='scene_unlock') quote.payload={...quote.payload,duration_days:config.SCENE_ACCESS_DAYS,grant_cycle:plan.grant_cycle??null};
   if(plan.kind==='subscription'){
    quote.payload={...quote.payload,account_subscription:true,subscription_tier:plan.subscription_tier??'base',subscription_change:input.subscription_change??'renew'};
@@ -37,9 +45,13 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
    if(input.subscription_change==='upgrade'){
     const upgrade=eligibleWebUpgrade(plan,rights);
     if(!upgrade)throw new WebError(409,'upgrade_unavailable');
-    if(upgrade.amount_rub==null||upgrade.amount_rub<=0)throw new WebError(409,'upgrade_price_unavailable');
-    quote.amount=String(upgrade.amount_rub);quote.amount_xtr=upgrade.amount_xtr;
-    quote.payload={...quote.payload,base_sku:upgrade.base_sku,upgrade_base_sku:upgrade.base_sku,upgrade_discount_percent:config.MEDIA_UPGRADE_DISCOUNT_PERCENT,full_discount_percent:config.MEDIA_FULL_DISCOUNT_PERCENT};
+    const upgradePrice=webProductPrice(plan,currency,upgrade);
+    if(upgradePrice.amount==null||upgradePrice.amount<=0)throw new WebError(409,'upgrade_price_unavailable');
+    quote.amount=String(upgradePrice.amount);quote.amount_xtr=upgrade.amount_xtr;
+    quote.payload={...quote.payload,base_sku:upgrade.base_sku,upgrade_base_sku:upgrade.base_sku,
+      ...(currency==='CRD'?{upgrade_discount_percent:config.mediaUpgradeCreditDiscountPercent,
+        original_amount_crd:upgradePrice.originalAmount}:{upgrade_discount_percent:config.MEDIA_UPGRADE_DISCOUNT_PERCENT,
+        full_discount_percent:config.MEDIA_FULL_DISCOUNT_PERCENT})};
    }
   }else if(input.subscription_change)throw new WebError(400,'unexpected_subscription_change');
   if(plan.kind!=='subscription'&&!context.scene_session_id)throw new WebError(409,'scene_required');
@@ -51,8 +63,8 @@ export async function buildWebQuote(repository:WebCommerceRepository,plans:(user
   } else if(videoFeature){
    if (plan.feature_key==='video_pass') {
     quote.payload={...quote.payload,user_id:userId,purchase_variant:plan.purchase_variant,paid_scene_unlock_token:plan.paid_scene_unlock_token ?? null,
-      original_amount:plan.original_amount_rub,discount_percent:plan.discount_percent ?? 0,
-      final_amount:plan.amount_rub,currency:'RUB',pass_only:!input.media_id};
+      original_amount:price.originalAmount,discount_percent:currency==='RUB'?(plan.discount_percent??0):0,
+      final_amount:price.amount,currency,pass_only:!input.media_id};
    }
    if(plan.feature_key==='video_unlock'&&!input.media_id)throw new WebError(400,'media_id_required');
    if(input.media_id){
@@ -165,14 +177,8 @@ export async function purchase(repository:WebCommerceRepository,providers:Paymen
     if (topup || internal) {
       if (!identityProof || !verifiedMethods(identityProof).length) throw new WebError(403,'registration_required');
     }
-    if (internal){
-      const rub=Number(quote.amount),price=creditPrice(rub);
-      if (price==null)throw new WebError(409,'web_price_unavailable');
-      quote.payload={...quote.payload,original_quote_rub:rub,...(typeof quote.payload?.original_amount==='number'?{original_settlement_amount:creditPrice(quote.payload.original_amount)}:{})};
-      quote.amount=String(price);quote.currency='CRD';
-    }
+    if(internal && quote.amount==='0')throw new WebError(409,'web_price_unavailable');
     if(!topup && input.provider==='paymentwings')throw new WebError(400,'payment_method_unavailable');
-    quote.settlement=input.settlement;
     if(!input.expected_price || input.expected_price.currency!==quote.currency || compareDecimals(input.expected_price.amount,quote.amount)!==0 ||
        (topup && input.expected_bonus_credits!==quote.payload?.bonus_credits))throw new WebError(409,'price_changed');
     if(internal){

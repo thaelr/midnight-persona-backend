@@ -5,6 +5,7 @@ export function applySubscriptionPlanOverrides<T extends {
   sku: string;
   amount_xtr: number;
   amount_rub?: number | null;
+  amount_crd?: number | null;
   days?: number;
   title: string;
   description: string;
@@ -28,6 +29,7 @@ export function applySubscriptionPlanOverrides<T extends {
     }
 
     const fullMultiplier = 1-config.MEDIA_FULL_DISCOUNT_PERCENT/100;
+    const creditOverride = override?.amount_crd;
     return [{
       ...plan,
       days: plan.tier === 'full' ? 30 : override?.days ?? plan.days,
@@ -36,6 +38,8 @@ export function applySubscriptionPlanOverrides<T extends {
         "amount_rub" in (override ?? {})
           ? override?.amount_rub == null ? null : plan.tier === 'full' ? Math.max(1,Math.round(override.amount_rub*fullMultiplier)) : override.amount_rub
           : plan.amount_rub ?? null,
+      ...(creditOverride === undefined ? {} : {amount_crd:creditOverride,original_amount_crd:creditOverride,
+        final_amount_crd:creditOverride,promo_key_crd:null}),
       upgrade_full_amount_xtr:override?.amount_xtr != null && plan.tier === 'full' ? override.amount_xtr*fullMultiplier : plan.upgrade_full_amount_xtr,
       upgrade_full_amount_rub:override?.amount_rub != null && plan.tier === 'full' ? override.amount_rub*fullMultiplier : plan.upgrade_full_amount_rub,
       title: override?.title ?? plan.title,
@@ -49,6 +53,7 @@ export function applySubscriptionPlanOverrides<T extends {
 export function applySceneUnlockOverride<T extends {
   amount_xtr: number;
   amount_rub?: number | null;
+  amount_crd?: number | null;
   title: string;
   description: string;
   label: string;
@@ -69,6 +74,8 @@ export function applySceneUnlockOverride<T extends {
       override && "amount_rub" in override
         ? override.amount_rub ?? null
         : plan.amount_rub ?? null,
+    ...(override?.amount_crd === undefined ? {} : {amount_crd:override.amount_crd,original_amount_crd:override.amount_crd,
+      final_amount_crd:override.amount_crd,promo_key_crd:null}),
     title: override?.title ?? plan.title,
     description: override?.description ?? plan.description,
     label: override?.label ?? plan.label,

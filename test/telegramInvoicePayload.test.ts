@@ -1,9 +1,10 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installTestEnv, testTelegramUxCopy } from "./testEnv.js";
 
 installTestEnv();
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON ??= JSON.stringify([{
+setMediaPlanFixture('subscriptions',[{
   sku: "payment_plan_7",
   days: 7,
   amount_xtr: 100,
@@ -11,16 +12,16 @@ process.env.MEDIA_SUBSCRIPTION_PLANS_JSON ??= JSON.stringify([{
   description: "description",
   label: "label",
   button_text: "button",
-}]);
-process.env.MEDIA_PHOTO_PLANS_JSON ??= JSON.stringify([{
+}],true);
+setMediaPlanFixture('photos',[{
   sku: "payment_media_1",
   amount_xtr: 10,
   title: "title",
   description: "description",
   label: "label",
   button_text: "button",
-}]);
-process.env.MEDIA_ACTION_PLANS_JSON ??= JSON.stringify([{
+}],true);
+setMediaPlanFixture('actions',[{
   sku: "payment_action_2",
   feature_key: "scene_unlock",
   amount_xtr: 80,
@@ -28,7 +29,7 @@ process.env.MEDIA_ACTION_PLANS_JSON ??= JSON.stringify([{
   description: "description",
   label: "label",
   button_text: "button",
-}]);
+}],true);
 
 const {
   buildTelegramInvoicePayload,

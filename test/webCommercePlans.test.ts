@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installTestEnv } from "./testEnv.js";
@@ -5,9 +6,9 @@ import { installTestEnv } from "./testEnv.js";
 process.env.NODE_ENV = "test";
 installTestEnv();
 const plan = { sku: "subscription", amount_xtr: 200, amount_rub: 1000, title: "Plan", description: "Public description", label: "Plan", button_text: "Buy" };
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON = JSON.stringify([{ ...plan, days: 14 }]);
-process.env.MEDIA_PHOTO_PLANS_JSON = JSON.stringify([{ ...plan, sku: "photo", amount_xtr: 10, amount_rub: 100 }]);
-process.env.MEDIA_ACTION_PLANS_JSON = JSON.stringify([{ ...plan, sku: "unlock", feature_key: "scene_unlock", amount_xtr: 80, amount_rub: 400 }]);
+setMediaPlanFixture('subscriptions',[{ ...plan, days: 14 }]);
+setMediaPlanFixture('photos',[{ ...plan, sku: "photo", amount_xtr: 10, amount_rub: 100 }]);
+setMediaPlanFixture('actions',[{ ...plan, sku: "unlock", feature_key: "scene_unlock", amount_xtr: 80, amount_rub: 400 }]);
 const { config } = await import("../src/config.js");
 const { MediaCommerceDecisionService } = await import("../src/application/mediaCommerceDecision.js");
 const { resolveSubscriptionPlans, resolvePhotoPlanBySku, resolveActionPlanByFeatureKey } = await import("../src/modules/products/plans.js");
@@ -50,4 +51,70 @@ test("Web account experiment overrides follow shared promotion precedence and hi
   assert.equal(plans.find((p) => p.sku === "subscription")?.subscription_days, 20);
   assert.equal(plans.some((p) => p.sku === "unlock"), false);
   assert.deepEqual(calls, ["loadAbTestAssignment","loadSceneAccessStatus"]);
+});
+
+test("package prices and credits are exact per provider; custom top-up rounds only RUB", async (t) => {
+  const {topupCatalog,topupQuote,invoiceAmount}=await import("../src/modules/products/creditPricing.js");
+  const settings=config.webCredits;
+  const previous=settings.topupProviders;
+  settings.topupProviders=['sbp','nowpayments','paymentwings'];
+  t.after(()=>{settings.topupProviders=previous;});
+  const {quotes}=topupCatalog([...settings.topupProviders]);
+  const packages=quotes.nowpayments!.packages;
+  assert.deepEqual(packages.map(pack=>[pack.base_credits,pack.bonus_credits,pack.total_credits,pack.price.amount]),[
+    [500,50,550,'4.99'],[1000,200,1200,'9.99'],[2000,500,2500,'19.99'],[5000,2000,7000,'49.99'],
+  ]);
+  assert.deepEqual(quotes.sbp!.packages.map(pack=>pack.price.amount),['399','799','1599','3999']);
+  assert.deepEqual(quotes.paymentwings!.packages,packages);
+  for(const provider of settings.topupProviders) {
+    for(const pack of quotes[provider]!.packages) {
+      const order=topupQuote(pack.base_credits,provider,[...settings.topupProviders]);
+      assert.deepEqual([order.amount,order.currency,order.payload?.bonus_credits],[pack.price.amount,pack.price.currency,pack.bonus_credits]);
+      assert.equal(invoiceAmount(order), provider==='sbp'?pack.price.amount:pack.price.amount.replace('.',''));
+    }
+  }
+  for(const [base,provider,amount] of [[100,'sbp','80'],[101,'sbp','81'],[101,'nowpayments','1.01'],[499,'paymentwings','4.99']] as const) {
+    const quote=topupQuote(base,provider,[provider]);
+    assert.equal(quote.amount,amount);
+    assert.equal(quote.payload?.bonus_credits,0);
+  }
+  assert.throws(()=>topupQuote(99,'sbp',['sbp']),{code:'invalid_topup_quantity'});
+});
+
+test("currency-specific promotions expire independently of base prices and top-ups", async () => {
+  const {applyPromotionToPlan,calculateFullUpgrade}=await import("../src/modules/products/plans.js");
+  const {applySubscriptionPlanOverrides,applySceneUnlockOverride}=await import("../src/modules/products/planOverrides.js");
+  const {topupQuote}=await import("../src/modules/products/creditPricing.js");
+  const priorProviders=config.webCredits.topupProviders;
+  config.webCredits.topupProviders=['sbp'];
+  const nominal={...plan,amount_crd:500};
+  const start='2026-12-20T00:00:00Z',end='2027-01-01T00:00:00Z';
+  const campaign={promo_key:'sale',starts_at:start,ends_at:end};
+  const oldPromos=config.MEDIA_PROMOTIONS_JSON;
+  try {
+    for (const [item,expected] of [
+      [{promo_amount_xtr:100},[100,1000,500,'sale',null,null]],
+      [{promo_amount_crd:300},[200,1000,300,null,null,'sale']],
+      [{promo_amount_xtr:100,promo_amount_rub:800,promo_amount_crd:300},[100,800,300,'sale','sale','sale']],
+    ] as const){
+      const campaignList=[{...campaign,items:[{sku:plan.sku,...item}]}];
+      const topup=topupQuote(500,'sbp',['sbp']);
+      config.MEDIA_PROMOTIONS_JSON=campaignList;
+      assert.deepEqual(topupQuote(500,'sbp',['sbp']),topup);
+      const price=applyPromotionToPlan(nominal,campaignList,Date.parse(end));
+      assert.deepEqual([price.amount_xtr,price.amount_rub,price.amount_crd,price.promo_key,price.promo_key_rub,price.promo_key_crd],expected);
+      assert.equal(price.original_amount_crd,500);
+      assert.equal(applyPromotionToPlan(nominal,campaignList,Date.parse(end)+1).amount_crd,500);
+    }
+  } finally {
+    config.MEDIA_PROMOTIONS_JSON=oldPromos;
+    config.webCredits.topupProviders=priorProviders;
+  }
+  const [overridden]=applySubscriptionPlanOverrides([nominal],{plans:[{sku:nominal.sku,amount_rub:900}]});
+  assert.equal(overridden?.amount_crd,500);
+  const scene=applySceneUnlockOverride(nominal,{scene_unlock:{amount_crd:190}});
+  assert.deepEqual([scene?.amount_xtr,scene?.amount_rub,scene?.amount_crd],[200,1000,190]);
+  const full={amount_xtr:300,amount_rub:1800,amount_crd:1500};
+  assert.equal(calculateFullUpgrade(full,nominal,25).amount_crd,1009);
+  assert.equal(calculateFullUpgrade(full,nominal,25,25).amount_crd,759);
 });

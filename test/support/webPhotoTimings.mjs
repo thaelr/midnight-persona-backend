@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 
 // Runs inside the existing native Web browser fixture. Only the external Writer/Auth/Storage are synthetic.
-export async function run({db,page,origin,o,expect},offer) {
+export async function run({db,page,origin,o,expect},offer,priceCrd) {
  const count=Number(process.env.MP_PHOTO_SAMPLES??20);
  assert.ok(Number.isInteger(count)&&count>=2&&count<=20);
  const giftCount=process.env.MP_PHOTO_CREDITS_ONLY==='1'?0:count-1;
  const initial=await db`SELECT sum(amount)::int AS balance FROM app_private.credit_ledger WHERE user_id=${o.userId}`;
- assert.ok(initial[0].balance>=(count-giftCount)*100);
+ assert.ok(initial[0].balance>=(count-giftCount)*priceCrd);
  const samples=[];
  await db`UPDATE public.users SET entitlements_jsonb=jsonb_build_object('free_photo_unlocks',${giftCount}::int) WHERE user_id=${o.userId}`;
  await page.goto(origin+'/#chats/'+o.code);
@@ -104,7 +104,7 @@ export async function run({db,page,origin,o,expect},offer) {
  const [wallet]=await db`SELECT (SELECT sum(amount)::int FROM app_private.credit_ledger WHERE user_id=${o.userId}) AS balance,
   (SELECT count(*)::int FROM app_private.credit_ledger WHERE user_id=${o.userId} AND reason='spend') AS debits,
   entitlements_jsonb->>'free_photo_unlocks' AS gifts FROM public.users WHERE user_id=${o.userId}`;
- assert.deepEqual([wallet.balance,wallet.debits,wallet.gifts],[initial[0].balance-(count-giftCount)*100,count-giftCount,'0']);
+ assert.deepEqual([wallet.balance,wallet.debits,wallet.gifts],[initial[0].balance-(count-giftCount)*priceCrd,count-giftCount,'0']);
  const rows=await db`SELECT count(*)::int AS n FROM public.chat_messages WHERE chat_id=${o.chatId}
   AND event_type IN ('media.photo.unlocked.free','media.photo.unlocked.paid','media.photo.unlocked.subscription','media.photo.unlocked.scene_pass')`;
  assert.equal(rows[0].n,count);

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {creditPackageFixture} from "./support/commerceConfig.js";
 
 const baselineSubscriptionPlans = [{
   sku: "sub_14",
@@ -33,6 +34,10 @@ const baselineActionPlans = [{
   button_text: "Pay",
 }];
 
+const baselinePlans = {subscriptions:baselineSubscriptionPlans,photos:baselinePhotoPlans,actions:baselineActionPlans};
+const planConfig = (override:Partial<Record<keyof typeof baselinePlans,unknown[]>> = {}) => JSON.stringify({...baselinePlans,...override});
+const campaignConfig = (campaigns:unknown[]) => JSON.stringify({campaigns});
+
 const envKeys = [
   "DATABASE_URL",
   "DAILY_FREE_LIMITS_JSON",
@@ -45,9 +50,8 @@ const envKeys = [
   "TELEGRAM_API_BASE_URL",
   "TELEGRAM_CHARACTER_GALLERY_ORDER_JSON",
   "TELEGRAM_CHARACTER_VOTE_URL",
-  "MEDIA_SUBSCRIPTION_PLANS_JSON",
-  "MEDIA_PHOTO_PLANS_JSON",
-  "MEDIA_ACTION_PLANS_JSON",
+  "MEDIA_PLANS_JSON",
+  "WEB_CREDIT_PACKAGES_JSON",
   "MEDIA_PROMOTIONS_JSON",
   "MAINTENANCE_MODE",
   "MAINTENANCE_TEXT",
@@ -68,10 +72,9 @@ async function importConfigWith(overrides: Record<string, string>) {
   process.env.TG_BOT_TOKEN = "test-telegram-bot-token";
   process.env.TELEGRAM_CHARACTER_GALLERY_ORDER_JSON = "[1,2,3,4]";
   process.env.TELEGRAM_CHARACTER_VOTE_URL = "https://example.com/vote";
-  process.env.MEDIA_SUBSCRIPTION_PLANS_JSON = JSON.stringify(baselineSubscriptionPlans);
-  process.env.MEDIA_PHOTO_PLANS_JSON = JSON.stringify(baselinePhotoPlans);
-  process.env.MEDIA_ACTION_PLANS_JSON = JSON.stringify(baselineActionPlans);
-  process.env.MEDIA_PROMOTIONS_JSON = "[]";
+  process.env.MEDIA_PLANS_JSON = planConfig();
+  process.env.WEB_CREDIT_PACKAGES_JSON = JSON.stringify(creditPackageFixture);
+  process.env.MEDIA_PROMOTIONS_JSON = campaignConfig([]);
 
   for (const [key, value] of Object.entries(overrides)) {
     process.env[key] = value;
@@ -139,20 +142,20 @@ test('Telegram handoff accepts only an explicitly configured HTTPS origin',async
 test("money JSON config rejects unknown fields and numeric strings", async () => {
   await assert.rejects(
     importConfigWith({
-      MEDIA_SUBSCRIPTION_PLANS_JSON: JSON.stringify([{
+      MEDIA_PLANS_JSON: planConfig({subscriptions:[{
         ...baselineSubscriptionPlans[0],
         ammount_xtr: 300,
-      }]),
+      }]}),
     }),
     /Invalid JSON config/u,
   );
 
   await assert.rejects(
     importConfigWith({
-      MEDIA_PHOTO_PLANS_JSON: JSON.stringify([{
+      MEDIA_PLANS_JSON: planConfig({photos:[{
         ...baselinePhotoPlans[0],
         amount_xtr: "10",
-      }]),
+      }]}),
     }),
     /Invalid JSON config/u,
   );
@@ -161,19 +164,19 @@ test("money JSON config rejects unknown fields and numeric strings", async () =>
 test("money JSON config rejects duplicate ids and overlapping promotions", async () => {
   const cases: Array<Record<string, string>> = [
     {
-      MEDIA_SUBSCRIPTION_PLANS_JSON: JSON.stringify([
+      MEDIA_PLANS_JSON: planConfig({subscriptions:[
         baselineSubscriptionPlans[0],
         { ...baselineSubscriptionPlans[0], title: "Duplicate" },
-      ]),
+      ]}),
     },
     {
-      MEDIA_ACTION_PLANS_JSON: JSON.stringify([
+      MEDIA_PLANS_JSON: planConfig({actions:[
         baselineActionPlans[0],
         { ...baselineActionPlans[0], sku: "other_action" },
-      ]),
+      ]}),
     },
     {
-      MEDIA_PROMOTIONS_JSON: JSON.stringify([{
+      MEDIA_PROMOTIONS_JSON: campaignConfig([{
         promo_key: "promo",
         starts_at: "2026-01-01T00:00:00Z",
         ends_at: "2026-01-02T00:00:00Z",
@@ -184,7 +187,7 @@ test("money JSON config rejects duplicate ids and overlapping promotions", async
       }]),
     },
     {
-      MEDIA_PROMOTIONS_JSON: JSON.stringify([
+      MEDIA_PROMOTIONS_JSON: campaignConfig([
         {
           promo_key: "promo_a",
           starts_at: "2026-01-01T00:00:00Z",
@@ -244,11 +247,46 @@ test("maintenance whitelist accepts only positive numeric Telegram user ids", as
 test("scene unlock upgrade is a strict video_pass-only price block", async () => {
   const block={amount_xtr:101,amount_rub:214,discount_percent:99};
   const check=(feature_key:string,scene_unlock_upgrade:unknown)=>importConfigWith({
-    MEDIA_ACTION_PLANS_JSON:JSON.stringify([{...baselineActionPlans[0],feature_key,scene_unlock_upgrade}]),
+    MEDIA_PLANS_JSON: planConfig({actions:[{...baselineActionPlans[0],feature_key,scene_unlock_upgrade}]}),
   });
   await check("video_pass",block);
   for(const bad of [{...block,amount_xtr:0},{...block,amount_rub:0.5},{...block,discount_percent:100},{...block,extra:1}]){
     await assert.rejects(check("video_pass",bad));
   }
   await assert.rejects(check("scene_unlock",block));
+});
+
+test('consolidated config validates package limits, global SKUs and independent promotions', async () => {
+  const campaigns = [{
+    promo_key:'sale',starts_at:'2026-12-20T00:00:00Z',ends_at:'2027-01-01T00:00:00Z',
+    items:[{sku:'sub_14',promo_amount_crd:300},{sku:'photo',promo_amount_xtr:5},{sku:'fast_skip',promo_amount_rub:70}],
+  }];
+  const plans=planConfig({subscriptions:[{...baselineSubscriptionPlans[0],amount_crd:500}]});
+  const valid=await importConfigWith({MEDIA_PLANS_JSON:plans,MEDIA_PROMOTIONS_JSON:JSON.stringify({
+    campaigns,discounts:{full_percent:17,upgrade_percent:13,upgrade_crd_percent:5},
+  })});
+  assert.equal(valid.webCredits.registrationReward,200);
+  assert.equal(valid.MEDIA_SUBSCRIPTION_PLANS_JSON[0].amount_crd,500);
+  assert.equal(valid.MEDIA_FULL_DISCOUNT_PERCENT,17);
+  assert.equal(valid.mediaUpgradeCreditDiscountPercent,5);
+  assert.equal(valid.MEDIA_PROMOTIONS_JSON[0].items[0].promo_amount_xtr,undefined);
+
+  await assert.rejects(importConfigWith({MEDIA_PLANS_JSON:planConfig({photos:[{...baselinePhotoPlans[0],sku:'SUB_14'}]})}));
+  for(const amount of ['40',0,1.5,2147483648]){
+    await assert.rejects(importConfigWith({MEDIA_PLANS_JSON:planConfig({photos:[{...baselinePhotoPlans[0],amount_crd:amount}]})}));
+  }
+  for(const item of [{sku:'credit_topup',promo_amount_xtr:1},{sku:'sub_14'},{sku:'sub_14',promo_amount_crd:500}]){
+    await assert.rejects(importConfigWith({MEDIA_PLANS_JSON:plans,MEDIA_PROMOTIONS_JSON:campaignConfig([{...campaigns[0],items:[item]}])}));
+  }
+  const [pack]=creditPackageFixture.packages;
+  for(const config of [
+    {...creditPackageFixture,custom_unit_minor:{USD:1,RUB:0}},
+    {...creditPackageFixture,custom_min:5001},
+    {...creditPackageFixture,packages:[pack,pack]},
+    {...creditPackageFixture,packages:[{...pack,bonus:2147483647}]},
+    {...creditPackageFixture,packages:[{...pack,RUB:39901}]},
+  ]){
+    await assert.rejects(importConfigWith({WEB_CREDIT_PACKAGES_JSON:JSON.stringify(config)}));
+  }
+  await assert.rejects(importConfigWith({WEB_CREDIT_PACKAGES_JSON:'invalid'}),/Invalid JSON config/u);
 });

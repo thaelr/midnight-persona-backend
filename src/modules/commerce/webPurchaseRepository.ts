@@ -4,8 +4,8 @@ import {loadSceneAccessStatus,loadFreeCredits,activateSubscription,activateScene
 import {MediaEventRepository} from '../media/mediaEventRepository.js';
 import { compareDecimals, normalizeDecimal, type ProviderCheckout, type ProviderPayment } from '../../payments/providers.js';
 import {MediaCommerceRepository} from '../../application/mediaCommerceRepository.js';
-import {resolveWebProductPlans} from '../products/webProductPlans.js';
-import {creditPrice,invoiceAmount} from '../products/creditPricing.js';
+import {resolveWebProductPlans,webProductPrice} from '../products/webProductPlans.js';
+import {invoiceAmount,topupQuote} from '../products/creditPricing.js';
 import {verifiedMethods} from '../accounts/verifiedIdentity.js';
 import {WebError,InsufficientCreditsError,type WebIdentity} from '../../web/types.js';
 import type {WebCommerceContext,WebCommerceQuote,WebPurchase,WebMediaOffer} from '../../web/commerceTypes.js';
@@ -152,23 +152,31 @@ export class WebCommerceRepository {
       if(offer.user_id!==userId || offer.scene_session_id!==quote.scene_session_id || (!quote.video_id&&!offer.available) ||
         hasVideoAccess(offer))throw new WebError(409,'stale_video_offer');
       const prices=resolveVideoPassPlan(offer.paid_scene_unlock_token);
-      if(!prices || prices.purchase_variant!==quote.payload?.purchase_variant || prices.paid_scene_unlock_token!==quote.payload?.paid_scene_unlock_token ||
-        prices.amount_rub!==Number(quote.payload?.original_quote_rub??quote.amount) || prices.amount_xtr!==quote.amount_xtr ||
-        prices.original_amount_rub!==quote.payload?.original_amount || prices.discount_percent!==quote.payload?.discount_percent)throw new WebError(409,'stale_video_offer');
+      if(!prices || prices.purchase_variant!==quote.payload?.purchase_variant ||
+        prices.paid_scene_unlock_token!==quote.payload?.paid_scene_unlock_token)throw new WebError(409,'stale_video_offer');
+      const currency=provider==='credits'?'CRD':'RUB';
+      const price=webProductPrice(prices,currency);
+      if(price.amount==null || String(price.amount)!==quote.amount || price.originalAmount!==quote.payload?.original_amount ||
+        (currency==='RUB' && (prices.amount_xtr!==quote.amount_xtr || prices.discount_percent!==quote.payload?.discount_percent)))
+        throw new WebError(409,quote.settlement?'price_changed':'stale_video_offer');
      }
     }
    }
-   if(quote.settlement && quote.kind!=='credit_topup'){
+   if(quote.kind==='credit_topup'){
+    const currentQuote=topupQuote(Number(quote.payload?.base_credits),provider,[provider]);
+    if(currentQuote.currency!==quote.currency || currentQuote.amount!==quote.amount ||
+      currentQuote.payload?.bonus_credits!==quote.payload?.bonus_credits)throw new WebError(409,'price_changed');
+   }else if(quote.settlement){
     const query=tx as unknown as typeof sql;
     const plans=await resolveWebProductPlans(new MediaCommerceRepository(query),new VideoCommerceRepository(query),quote.chat_id);
     const currentPlan=plans.find(plan=>plan.sku===quote.sku);
     if(!currentPlan)throw new WebError(409,'stale_offer');
     const upgrade=quote.payload?.subscription_change==='upgrade'
       ? eligibleWebUpgrade(currentPlan,await getEntitlements(tx,userId)) : null;
-    const rub=upgrade?upgrade.amount_rub:currentPlan.amount_rub;
-    const amount=provider==='credits'?creditPrice(rub??null):rub;
-    if(amount==null || compareDecimals(String(amount),quote.amount)!==0 || currentPlan.promo_key!==quote.payload?.promo_key ||
-       currentPlan.subscription_days!==quote.subscription_days ||
+    const currency=provider==='credits'?'CRD':'RUB';
+    const price=webProductPrice(currentPlan,currency,upgrade);
+    if(currency!==quote.currency || price.amount==null || compareDecimals(String(price.amount),quote.amount)!==0 ||
+       price.promoKey!==quote.payload?.promo_key || currentPlan.subscription_days!==quote.subscription_days ||
        (currentPlan.grant_cycle??null)!==(quote.payload?.grant_cycle??null))
       throw new WebError(409,'price_changed');
    }

@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -79,7 +80,7 @@ test('native Web debounce combines two messages and measures worker acknowledgem
 });
 
 function installQueuePlans(){
- const plan={sku:'neutral',title:'Neutral',description:'Neutral',label:'Neutral',button_text:'Neutral',amount_xtr:10,amount_rub:100};process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,days:7}]);process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([plan]);process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...plan,feature_key:'scene_unlock'}]);
+ const plan={sku:'neutral',title:'Neutral',description:'Neutral',label:'Neutral',button_text:'Neutral',amount_xtr:10,amount_rub:100};setMediaPlanFixture('subscriptions',[{...plan,days:7}]);setMediaPlanFixture('photos',[{...plan,sku:'fixture-photo'}]);setMediaPlanFixture('actions',[{...plan,sku:'fixture-action',feature_key:'scene_unlock'}]);
 }
 
 test('stored Web photo offers and unlocks retain panel identity on event replay', async t => {

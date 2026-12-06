@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installTestEnv } from "./testEnv.js";
@@ -6,9 +7,9 @@ import type { WebRepositoryContract, WebProfile } from "../src/web/types.js";
 process.env.NODE_ENV = "test";
 installTestEnv();
 const plan = { sku: "test", amount_xtr: 1, title: "test", description: "test", label: "test", button_text: "test" };
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON ??= JSON.stringify([{ ...plan, days: 1 }]);
-process.env.MEDIA_PHOTO_PLANS_JSON ??= JSON.stringify([plan]);
-process.env.MEDIA_ACTION_PLANS_JSON ??= JSON.stringify([{ ...plan, feature_key: "scene_unlock" }]);
+setMediaPlanFixture('subscriptions',[{ ...plan, days: 1 }],true);
+setMediaPlanFixture('photos',[{...plan,sku:'fixture-photo'}],true);
+setMediaPlanFixture('actions',[{ ...plan,sku:'fixture-action',feature_key: "scene_unlock" }],true);
 const { buildApp } = await import("../src/server.js");
 
 test("Web is disabled by default while existing health/internal route protection remains", async (t) => {

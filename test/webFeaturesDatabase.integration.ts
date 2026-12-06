@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -9,9 +10,9 @@ test('Web feature repositories use the actual isolated SQL contracts',async t=>{
  const parsed=new URL(url);assert.ok(['127.0.0.1','localhost'].includes(parsed.hostname)&&parsed.pathname.includes('test'),'Local isolated test database required');
  process.env.NODE_ENV='test';process.env.DATABASE_URL=url;installTestEnv();
  const invoice={title:'Test',description:'Neutral test',label:'Test',button_text:'Buy',amount_xtr:10,amount_rub:100};
- process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...invoice,sku:'test_base',days:30}]);
- process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{...invoice,sku:'test_photo'}]);
- process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...invoice,sku:'test_skip',feature_key:'fast_scene_skip'}]);
+ setMediaPlanFixture('subscriptions',[{...invoice,sku:'test_base',days:30}]);
+ setMediaPlanFixture('photos',[{...invoice,sku:'test_photo'}]);
+ setMediaPlanFixture('actions',[{...invoice,sku:'test_skip',feature_key:'fast_scene_skip'}]);
  const [{WebRepository},{WebFeaturesRepository},{linkHash}]=await Promise.all([import('../src/modules/chats/webRepository.js'),import('../src/web/featuresRepository.js'),import('../src/web/telegramLink.js')]);
  const db=postgres(url,{max:6,prepare:false,onnotice:()=>{}});t.after(()=>db.end());
  const accounts=new WebRepository(db),features=new WebFeaturesRepository(accounts,db);

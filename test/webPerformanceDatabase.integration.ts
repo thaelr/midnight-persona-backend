@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,7 @@ import {installTestEnv} from './testEnv.js';
 import {WEB_HISTORY_CTE} from '../src/web/history.js';
 
 test('actual DB batching, OpenAPI and concurrent read load',async t=>{
- const url=process.env.TEST_DATABASE_URL!;assert.ok(url&&new URL(url).hostname==='127.0.0.1'&&new URL(url).pathname.includes('gateway_test'));process.env.DATABASE_URL=url;process.env.NODE_ENV='test';installTestEnv();const plan={sku:'neutral',title:'Neutral',description:'Neutral',label:'Neutral',button_text:'Neutral',amount_xtr:10,amount_rub:100};process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,days:7}]);process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([plan]);process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...plan,feature_key:'scene_unlock'}]);process.env.SUPABASE_URL='https://example.supabase.co';
+ const url=process.env.TEST_DATABASE_URL!;assert.ok(url&&new URL(url).hostname==='127.0.0.1'&&new URL(url).pathname.includes('gateway_test'));process.env.DATABASE_URL=url;process.env.NODE_ENV='test';installTestEnv();const plan={sku:'neutral',title:'Neutral',description:'Neutral',label:'Neutral',button_text:'Neutral',amount_xtr:10,amount_rub:100};setMediaPlanFixture('subscriptions',[{...plan,days:7}]);setMediaPlanFixture('photos',[{...plan,sku:'fixture-photo'}]);setMediaPlanFixture('actions',[{...plan,sku:'fixture-action',feature_key:'scene_unlock'}]);process.env.SUPABASE_URL='https://example.supabase.co';
  const [{WebRepository},{WebCommerceRepository},{MediaCatalogRepository}]=await Promise.all([import('../src/modules/chats/webRepository.js'),import('../src/modules/commerce/webPurchaseRepository.js'),import('../src/modules/media/catalogRepository.js')]);
  const statements:{sql:string;params:unknown[]}[]=[];let track=false;const db=postgres(url,{max:20,prepare:false,onnotice:()=>{},debug(_connection,sql,params){if(track&&!/^(begin|commit|rollback)/i.test(sql)&&!sql.includes('pg_catalog.pg_type'))statements.push({sql,params});}});t.after(()=>db.end());const repo=new WebRepository(db),commerce=new WebCommerceRepository(db);
  const userId=(await repo.bootstrap({auth_user_id:randomUUID(),display_name:'Performance fixture',locale:'en',is_anonymous:false})).user_id;await repo.updateMe(userId,{language:'en'});await repo.confirmAge(userId);await repo.acceptTerms(userId);

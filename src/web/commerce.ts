@@ -12,7 +12,8 @@ import type { WebRepositoryContract } from './types.js';
 import { WebError } from './types.js';
 import {verifiedMethods} from '../modules/accounts/verifiedIdentity.js';
 import type {WebIdentity} from './types.js';
-import {creditPrice,creditTopupSku,photoPrice,topupCatalog,topupProviders} from '../modules/products/creditPricing.js';
+import {creditTopupSku,photoPrice,topupCatalog,topupProviders} from '../modules/products/creditPricing.js';
+import {webProductPrice} from '../modules/products/webProductPlans.js';
 import { config } from '../config.js';
 import type { WebProductPlan } from './commerceTypes.js';
 import type { LocalizationService } from '../localization.js';
@@ -81,13 +82,34 @@ export class WebCommerceService {
    const action=p.kind!=='subscription'?undefined
     : !rights.subscription_active?'new'
     : p.sku===rights.subscription_sku?'renew'
-    : !rights.full_active&&p.subscription_tier==='full'?(upgrade&&Number(upgrade.amount_rub)>0?'upgrade':'new')
+    : !rights.full_active&&p.subscription_tier==='full'?(upgrade&&(Number(upgrade.amount_rub)>0 || credits&&webProductPrice(p,'CRD',upgrade).amount!=null)?'upgrade':'new')
     : undefined;
    const panel=context!=null && (p.kind==='subscription'?p.show_in_panel!==false && (action==='new'||action==='upgrade')
     : ['scene_unlock','video_unlock','video_pass'].includes(p.feature_key??''));
-   const credit=creditPrice(action==='upgrade'&&upgrade ? upgrade.amount_rub : p.amount_rub);
-   const external=credits?(p.kind==='subscription'?fiatProviders:[]):fiatProviders;
-   return {...(credits?{...(credit===null?{}:{credit_price:credit}),settlement_methods:[...(credit==null?[]:['credits']),...(external.length&&p.amount_rub!=null?['external']:[])]}:{}),show_in_panel:panel,...(action?{subscription_action:action}:{}),...((p.kind==='feature'||credits&&p.kind==='photo')?{free_available:free}:{}),sku:p.sku,kind:p.kind,title:p.title,description:p.description,price:p.amount_rub==null?null:{amount:String(p.amount_rub),currency:'RUB'},original_price:p.original_amount_rub==null?null:{amount:String(p.original_amount_rub),currency:'RUB'},promo_key:p.promo_key,subscription_days:p.subscription_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,purchase_variant:p.purchase_variant,scene_session_id:p.scene_session_id??(p.kind!=='subscription'?context?.scene_session_id??undefined:undefined),discount_percent:p.discount_percent,requires_chat:p.kind!=='subscription',upgrade:upgrade&&upgrade.amount_rub!=null&&upgrade.amount_rub>0?{subscription_change:'upgrade',base_sku:upgrade.base_sku,price:{amount:String(upgrade.amount_rub),currency:'RUB'},days:30}:null,providers:p.amount_rub==null?[]:external};
+   const rub=webProductPrice(p,'RUB');
+   const credit=webProductPrice(p,'CRD',action==='upgrade'?upgrade:null);
+   const external=(!credits||p.kind==='subscription') && rub.amount!=null &&
+     (action!=='upgrade'||Number(upgrade?.amount_rub)>0)?fiatProviders:[];
+   const creditUpgrade=upgrade?webProductPrice(p,'CRD',upgrade):null;
+   return {
+    ...(credits?{
+      ...(credit.amount==null?{}:{credit_price:credit.amount,credit_original_price:credit.originalAmount,credit_promo_key:credit.promoKey}),
+      credit_upgrade:creditUpgrade?.amount!=null&&upgrade
+        ?{subscription_change:'upgrade',base_sku:upgrade.base_sku,price:{amount:String(creditUpgrade.amount),currency:'CRD'},days:30}:null,
+      settlement_methods:[...(credit.amount==null?[]:['credits']),...(external.length?['external']:[])],
+    }:{}),
+    show_in_panel:panel,...(action?{subscription_action:action}:{}),
+    ...((p.kind==='feature'||credits&&p.kind==='photo')?{free_available:free}:{}),
+    sku:p.sku,kind:p.kind,title:p.title,description:p.description,
+    price:rub.amount==null?null:{amount:String(rub.amount),currency:'RUB'},
+    original_price:rub.originalAmount==null?null:{amount:String(rub.originalAmount),currency:'RUB'},promo_key:rub.promoKey,
+    subscription_days:p.subscription_days,subscription_tier:p.subscription_tier,feature_key:p.feature_key,
+    purchase_variant:p.purchase_variant,scene_session_id:p.scene_session_id??(p.kind!=='subscription'?context?.scene_session_id??undefined:undefined),
+    discount_percent:p.discount_percent,requires_chat:p.kind!=='subscription',
+    upgrade:upgrade&&Number(upgrade.amount_rub)>0
+      ?{subscription_change:'upgrade',base_sku:upgrade.base_sku,price:{amount:String(upgrade.amount_rub),currency:'RUB'},days:30}:null,
+    providers:external,
+   };
   });
   if(!credits)return {products,providers:fiatProviders,pricing_requires_chat:chatId==null};
   const item:{kind:'credit_topup';sku:string;title:string;description:string;price:null;original_price:null;promo_key:null;
@@ -159,7 +181,7 @@ export class WebCommerceService {
   if(!plan)throw new WebError(404,'product_not_found');
   const decision=await this.decisions.evaluate({interaction_mode:'prepare_offer',source:'web',chat_id:context.chat_id,scene_session_id:context.scene_session_id,turn_no:Math.max(0,context.turn_no),scene_turn_no:Math.max(0,context.scene_turn_no??0),media_signature:input.media_signature,photo_sku:input.sku,base_price_xtr:plan.amount_xtr,should_offer:true});
   if(!decision.has_media_offer)return {offered:false};
-  const offer=await this.repository.recordOffer(userId,code,{...input,scene_session_id:input.scene_session_id??context.scene_session_id,turn_no:context.turn_no,scene_turn_no:context.scene_turn_no,price:photoPrice(decision.price_required??0,plan.amount_rub),price_required:decision.price_required??0});
+  const offer=await this.repository.recordOffer(userId,code,{...input,scene_session_id:input.scene_session_id??context.scene_session_id,turn_no:context.turn_no,scene_turn_no:context.scene_turn_no,price:photoPrice(decision.price_required??0,plan),price_required:decision.price_required??0});
   return {offered:true,media_id:offer.media_id,media_kind:'photo',price_required:decision.price_required};
  }
 }

@@ -48,7 +48,7 @@ export class WebPhotoPanels {
     if(!state.active)throw new WebError(409,'stale_scene');
     if(!state.next)throw new WebError(409,'photo_unavailable');
     const required=calculateMediaPriceRequired({source:'web',subscription_active:state.context.subscription_active,scene_access_active:state.context.scene_access_active,free_photos_today:(state.context.free_photos_today??0)+(state.context.pending_free_photos??0),base_price_xtr:state.plan.amount_xtr});
-    const conditions={price:photoPrice(required,state.plan.amount_rub),price_required:required};
+    const conditions={price:photoPrice(required,state.plan),price_required:required};
     // The immutable panel and scene survive browsing. No catalog choice or URL
     // comes from the caller; the existing unlock/payment route grants access.
     const [offer]=await rows(tx,"INSERT INTO app_private.web_media_offers(user_id,chat_id,scene_session_id,media_id,sku,media_signature,panel_id,turn_no,scene_turn_no,conditions) VALUES($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10::text::jsonb) ON CONFLICT(chat_id,scene_session_id,media_id) DO UPDATE SET conditions=EXCLUDED.conditions RETURNING user_id,chat_id,scene_session_id,media_id::text,sku,panel_id,conditions",[userId,state.chat.chat_id,state.panel.scene_session_id,state.next.uuid,state.panel.sku,state.panel.media_signature,state.panel.panel_id,state.panel.turn_no,state.panel.scene_turn_no,JSON.stringify(conditions)]);

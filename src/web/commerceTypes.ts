@@ -8,6 +8,10 @@ export type WebProductPlan = {
  amount_xtr: number;
  amount_rub: number | null;
  original_amount_rub: number | null;
+ amount_crd?: number | null;
+ original_amount_crd?: number | null;
+ promo_key_rub?: string | null;
+ promo_key_crd?: string | null;
  promo_key: string | null;
  subscription_days?: number;
  subscription_tier?: 'base' | 'full';

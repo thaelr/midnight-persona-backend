@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -8,9 +9,9 @@ import {installTestEnv} from './testEnv.js';
 
 process.env.NODE_ENV='test';installTestEnv();
 const testPlan={sku:'fixture',amount_xtr:10,amount_rub:100,title:'Fixture',description:'Neutral test',label:'Fixture',button_text:'Buy'};
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...testPlan,days:30}]);
-process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([testPlan]);
-process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...testPlan,feature_key:'scene_unlock'}]);
+setMediaPlanFixture('subscriptions',[{...testPlan,days:30}]);
+setMediaPlanFixture('photos',[{...testPlan,sku:'fixture-photo'}]);
+setMediaPlanFixture('actions',[{...testPlan,sku:'fixture-action',feature_key:'scene_unlock'}]);
 const {WebRepository}=await import('../src/modules/chats/webRepository.js');
 
 test('browser CORS preflight permits only configured origins and required headers without bypassing bearer authorization',async(t)=>{

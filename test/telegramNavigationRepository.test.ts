@@ -1,20 +1,21 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installTestEnv } from "./testEnv.js";
 
 installTestEnv();
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON ??= JSON.stringify([{
+setMediaPlanFixture('subscriptions',[{
   sku: "test_subscription", days: 30, amount_xtr: 100,
   title: "Test", description: "Test", label: "Test", button_text: "Test",
-}]);
-process.env.MEDIA_PHOTO_PLANS_JSON ??= JSON.stringify([{
+}],true);
+setMediaPlanFixture('photos',[{
   sku: "test_photo", amount_xtr: 10,
   title: "Test", description: "Test", label: "Test", button_text: "Test",
-}]);
-process.env.MEDIA_ACTION_PLANS_JSON ??= JSON.stringify([{
+}],true);
+setMediaPlanFixture('actions',[{
   sku: "test_action", feature_key: "scene_unlock", amount_xtr: 10,
   title: "Test", description: "Test", label: "Test", button_text: "Test",
-}]);
+}],true);
 
 const { TelegramNavigationRepository } = await import(
   "../src/telegramNavigationRepository.js"

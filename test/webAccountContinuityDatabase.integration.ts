@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -17,9 +18,9 @@ test('HTTP account continuity with verified Supabase responses and real PostgreS
   process.env.WEB_PUBLIC_ORIGIN = 'https://web.example';
   installTestEnv();
   const product = {sku:'neutral', title:'Neutral', description:'Neutral', label:'Neutral', button_text:'Neutral', amount_xtr:10};
-  process.env.MEDIA_SUBSCRIPTION_PLANS_JSON = JSON.stringify([{...product,days:30}]);
-  process.env.MEDIA_PHOTO_PLANS_JSON = JSON.stringify([product]);
-  process.env.MEDIA_ACTION_PLANS_JSON = JSON.stringify([{...product,feature_key:'scene_unlock'}]);
+  setMediaPlanFixture('subscriptions',[{...product,days:30}]);
+  setMediaPlanFixture('photos',[{...product,sku:'fixture-photo'}]);
+  setMediaPlanFixture('actions',[{...product,sku:'fixture-action',feature_key:'scene_unlock'}]);
   const [{WebRepository},{ChatAccessRepository},{MediaCommerceRepository},{AccessDecisionService},{LocalizationRepository},{LocalizationService}] = await Promise.all([
     import('../src/modules/chats/webRepository.js'), import('../src/application/chatAccessRepository.js'),
     import('../src/application/mediaCommerceRepository.js'), import('../src/application/telegramRouterDecision.js'),

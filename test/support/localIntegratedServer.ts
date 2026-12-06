@@ -1,3 +1,4 @@
+import {creditPackageFixture,setMediaPlanFixture} from './commerceConfig.js';
 /** Local browser fixture: real HTTP routes/repositories/Postgres, synthetic Auth/payment transport.
  * Never load production credentials. Database must be a dedicated loopback test database.
  */
@@ -32,15 +33,13 @@ process.env.NOWPAYMENTS_ENABLED='false';
 const checkQuota = process.env.LOCAL_FIXTURE_AUTH_QUOTA === '1';
 if (checkQuota||handoff) process.env.DAILY_FREE_LIMITS_JSON = JSON.stringify({messages:10, registered_messages:20, photos:3});
 process.env.TG_BOT_TOKEN='local-fixture-no-external-telegram';
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{sku:'browser_base',title:'Fixture Base',description:'Neutral local plan',label:'Base',button_text:'Buy',amount_xtr:10,amount_rub:100,days:30}]);
-process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{sku:'browser_photo',title:'Fixture Photo',description:'Neutral local photo',label:'Photo',button_text:'Buy',amount_xtr:10,amount_rub:100}]);
-process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{sku:'browser_skip',feature_key:'fast_scene_skip',title:'Fixture Skip',description:'Neutral local action',label:'Skip',button_text:'Buy',amount_xtr:10,amount_rub:100}]);
+setMediaPlanFixture('subscriptions',[{sku:'browser_base',title:'Fixture Base',description:'Neutral local plan',label:'Base',button_text:'Buy',amount_xtr:10,amount_rub:100,amount_crd:100,days:30}]);
+setMediaPlanFixture('photos',[{sku:'browser_photo',title:'Fixture Photo',description:'Neutral local photo',label:'Photo',button_text:'Buy',amount_xtr:10,amount_rub:100,amount_crd:100}]);
+setMediaPlanFixture('actions',[{sku:'browser_skip',feature_key:'fast_scene_skip',title:'Fixture Skip',description:'Neutral local action',label:'Skip',button_text:'Buy',amount_xtr:10,amount_rub:100,amount_crd:100}]);
 if(credit){
  process.env.WEB_CREDITS_ENABLED=creditMode==='on'?'true':'false';
  process.env.WEB_CREDIT_TOPUP_PROVIDERS='nowpayments';
- process.env.WEB_CREDIT_USD_UNIT_MINOR='2';
- process.env.WEB_CREDIT_TOPUP_MAX='10000';
- process.env.WEB_CREDIT_BONUS_PERCENT='10';
+ process.env.WEB_CREDIT_PACKAGES_JSON=JSON.stringify({...creditPackageFixture,max_base:10000});
 }
 installTestEnv();
 // Any accidentally reached external transport fails closed in this test process.

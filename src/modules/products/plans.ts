@@ -6,6 +6,7 @@ type InvoicePlan = {
   sku: string;
   amount_xtr: number;
   amount_rub?: number | null;
+  amount_crd?: number | null;
   title: string;
   description: string;
   label: string;
@@ -17,7 +18,11 @@ export type PromotedInvoicePlan<T extends InvoicePlan> = T & {
   final_amount_xtr: number;
   original_amount_rub: number | null;
   final_amount_rub: number | null;
+  original_amount_crd: number | null;
+  final_amount_crd: number | null;
   promo_key: string | null;
+  promo_key_rub: string | null;
+  promo_key_crd: string | null;
   promo_active: boolean;
   upgrade_full_amount_xtr?: number;
   upgrade_full_amount_rub?: number | null;
@@ -42,59 +47,24 @@ function isPromotionActive(promotion: MediaPromotion, nowMs: number): boolean {
     && nowMs <= endsAt;
 }
 
-function resolvePromotionAmountForSku(
-  promotion: MediaPromotion,
-  normalizedSku: string,
-): { amount_xtr: number; amount_rub: number | null } | null {
-  const item = promotion.items.find(
-    (entry) => normalizeString(entry.sku)?.toLowerCase() === normalizedSku,
-  );
-
-  return item
-    ? {
-      amount_xtr: Math.max(1, Math.trunc(item.promo_amount_xtr)),
-      amount_rub:
-        item.promo_amount_rub != null
-          ? Math.max(1, Math.trunc(item.promo_amount_rub))
-          : null,
-    }
-    : null;
+function resolvePromotionAmountForSku(promotion: MediaPromotion, normalizedSku: string) {
+  return promotion.items.find(entry => normalizeString(entry.sku)?.toLowerCase() === normalizedSku);
 }
 
 export function resolvePromotionForSku(
   sku: string,
   promotions: MediaPromotion[] = config.MEDIA_PROMOTIONS_JSON,
   nowMs: number = Date.now(),
-): {
-  promo_key: string;
-  promo_amount_xtr: number;
-  promo_amount_rub: number | null;
-} | null {
+) {
   const normalizedSku = normalizeString(sku)?.toLowerCase();
-  if (!normalizedSku) {
-    return null;
-  }
+  if (!normalizedSku) return null;
 
-  let matchedPromotion: {
-    promo_key: string;
-    promo_amount_xtr: number;
-    promo_amount_rub: number | null;
-  } | null = null;
-
+  let matchedPromotion: (MediaPromotion['items'][number] & {promo_key:string}) | null = null;
   for (const promotion of promotions) {
-    if (!isPromotionActive(promotion, nowMs)) {
-      continue;
-    }
-    const promoAmount = resolvePromotionAmountForSku(promotion, normalizedSku);
-    if (promoAmount != null) {
-      matchedPromotion = {
-        promo_key: promotion.promo_key,
-        promo_amount_xtr: promoAmount.amount_xtr,
-        promo_amount_rub: promoAmount.amount_rub,
-      };
-    }
+    if (!isPromotionActive(promotion, nowMs)) continue;
+    const item = resolvePromotionAmountForSku(promotion, normalizedSku);
+    if (item) matchedPromotion = {...item,promo_key:promotion.promo_key};
   }
-
   return matchedPromotion;
 }
 
@@ -108,22 +78,29 @@ export function applyPromotionToPlan<T extends InvoicePlan>(
     plan.amount_rub != null
       ? Math.max(1, Math.trunc(plan.amount_rub))
       : null;
+  const originalAmountCrd = plan.amount_crd ?? null;
   const promotion = resolvePromotionForSku(plan.sku, promotions, nowMs);
   const finalAmount = promotion?.promo_amount_xtr ?? originalAmount;
   const finalAmountRub = originalAmountRub == null
     ? null
     : promotion?.promo_amount_rub ?? originalAmountRub;
 
+  const finalAmountCrd = originalAmountCrd == null ? null : promotion?.promo_amount_crd ?? originalAmountCrd;
   return {
     ...plan,
+    amount_crd: finalAmountCrd ?? undefined,
     amount_xtr: finalAmount,
     amount_rub: finalAmountRub,
     original_amount_xtr: originalAmount,
     final_amount_xtr: finalAmount,
     original_amount_rub: originalAmountRub,
     final_amount_rub: finalAmountRub,
-    promo_key: promotion?.promo_key ?? null,
-    promo_active: promotion != null,
+    original_amount_crd: originalAmountCrd,
+    final_amount_crd: finalAmountCrd,
+    promo_key: promotion?.promo_amount_xtr != null ? promotion.promo_key : null,
+    promo_key_rub: originalAmountRub != null && promotion?.promo_amount_rub != null ? promotion.promo_key : null,
+    promo_key_crd: originalAmountCrd != null && promotion?.promo_amount_crd != null ? promotion.promo_key : null,
+    promo_active: promotion?.promo_amount_xtr != null,
   };
 }
 
@@ -170,15 +147,34 @@ export function roundUpgradePrice(value: number): number {
   return Math.max(9, Math.ceil((value - 9) / 10) * 10 + 9);
 }
 
-export function calculateFullUpgrade<T extends {amount_xtr:number;amount_rub?:number|null;upgrade_full_amount_xtr?:number;upgrade_full_amount_rub?:number|null}>(
-  discountedFull: T, nominalBase: {amount_xtr:number;amount_rub?:number|null}, discountPercent: number,
-): {amount_xtr:number;amount_rub:number|null} {
-  if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 100) throw new Error('Invalid upgrade discount');
+type UpgradePrices = {
+  amount_xtr:number; amount_rub?:number|null; amount_crd?:number|null;
+  original_amount_crd?:number|null; upgrade_full_amount_xtr?:number; upgrade_full_amount_rub?:number|null;
+};
+
+export function calculateFullUpgrade(
+  discountedFull: UpgradePrices, nominalBase: UpgradePrices, discountPercent: number,
+  creditDiscountPercent: number = config.mediaUpgradeCreditDiscountPercent,
+) {
+  for (const percent of [discountPercent,creditDiscountPercent]) {
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) throw new Error('Invalid upgrade discount');
+  }
   const multiplier = 1 - discountPercent / 100;
+  const creditMultiplier = BigInt(10000 - Math.round(creditDiscountPercent * 100));
+  const creditUpgrade = (full:number|null|undefined) => {
+    if (full == null || nominalBase.amount_crd == null) return null;
+    const discounted = BigInt(full - nominalBase.amount_crd) * creditMultiplier;
+    if (discounted <= 0n) return 0;
+    // Ceil the exact CRD difference, then take the next integer ending in 9.
+    const wholeCredits = (discounted + 9999n) / 10000n;
+    return Number(wholeCredits / 10n * 10n + 9n);
+  };
   return {
     amount_xtr: roundUpgradePrice(((discountedFull.upgrade_full_amount_xtr ?? discountedFull.amount_xtr) - nominalBase.amount_xtr) * multiplier),
     amount_rub: discountedFull.amount_rub == null || nominalBase.amount_rub == null ? null
       : roundUpgradePrice(((discountedFull.upgrade_full_amount_rub ?? discountedFull.amount_rub) - nominalBase.amount_rub) * multiplier),
+    amount_crd: creditUpgrade(discountedFull.amount_crd),
+    original_amount_crd: creditUpgrade(discountedFull.original_amount_crd ?? discountedFull.amount_crd),
   };
 }
 
@@ -210,5 +206,6 @@ export function resolveVideoPassPlan(paidSceneUnlockToken: string | null) {
   return {...plan, purchase_variant: 'scene_unlock_upgrade' as const, paid_scene_unlock_token: paidSceneUnlockToken,
     amount_xtr: amountXtr, final_amount_xtr: amountXtr, original_amount_xtr: prices.amount_xtr,
     amount_rub: amountRub, final_amount_rub: amountRub, original_amount_rub: prices.amount_rub,
-    discount_percent: prices.discount_percent, promo_key: null, promo_active: false};
+    amount_crd: prices.amount_crd, final_amount_crd: prices.amount_crd ?? null, original_amount_crd: prices.amount_crd ?? null,
+    discount_percent: prices.discount_percent, promo_key: null, promo_key_rub: null, promo_key_crd: null, promo_active: false};
 }

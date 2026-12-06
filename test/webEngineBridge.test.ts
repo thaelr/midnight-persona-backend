@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
@@ -7,9 +8,9 @@ import { WebError } from '../src/web/types.js';
 process.env.NODE_ENV='test';
 installTestEnv();
 const plan={sku:'fixture',amount_xtr:10,title:'Fixture',description:'Fixture',label:'Fixture',button_text:'Fixture'};
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON??=JSON.stringify([{...plan,days:1}]);
-process.env.MEDIA_PHOTO_PLANS_JSON??=JSON.stringify([plan]);
-process.env.MEDIA_ACTION_PLANS_JSON??=JSON.stringify([{...plan,feature_key:'scene_unlock'}]);
+setMediaPlanFixture('subscriptions',[{...plan,days:1}],true);
+setMediaPlanFixture('photos',[{...plan,sku:'fixture-photo'}],true);
+setMediaPlanFixture('actions',[{...plan,sku:'fixture-action',feature_key:'scene_unlock'}],true);
 const {registerWebEngineRoutes}=await import('../src/web/engineBridge.js');
 const {config}=await import('../src/config.js');
 const headers={[config.INTERNAL_API_KEY_HEADER.toLowerCase()]:config.INTERNAL_API_KEY};

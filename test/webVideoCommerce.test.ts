@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
@@ -9,10 +10,10 @@ import type { WebRepositoryContract } from '../src/web/types.js';
 
 process.env.NODE_ENV='test';installTestEnv();
 const basePlan={sku:'base',amount_xtr:30,amount_rub:300,title:'Base',description:'Base benefits',label:'Base',button_text:'Buy',days:14};
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([basePlan,{...basePlan,sku:'full',tier:'full',days:30,amount_xtr:100,amount_rub:1000}]);
+setMediaPlanFixture('subscriptions',[basePlan,{...basePlan,sku:'full',tier:'full',days:30,amount_xtr:100,amount_rub:1000}]);
 const {days: _days,...invoicePlan}=basePlan;
-process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{...invoicePlan,sku:'photo'}]);
-process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...invoicePlan,sku:'video',feature_key:'video_unlock'}]);
+setMediaPlanFixture('photos',[{...invoicePlan,sku:'photo'}]);
+setMediaPlanFixture('actions',[{...invoicePlan,sku:'video',feature_key:'video_unlock'}]);
 process.env.MEDIA_VIDEO_ENABLED='true';
 process.env.SUPABASE_URL='https://example.supabase.co';
 process.env.SUPABASE_SERVICE_ROLE_KEY='test-server-key';

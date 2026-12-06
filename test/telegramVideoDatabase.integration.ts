@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -9,9 +10,9 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
   const location=new URL(url);assert.ok(['localhost','127.0.0.1'].includes(location.hostname)&&location.pathname.includes('test'));
   process.env.NODE_ENV='test';process.env.DATABASE_URL=url;installTestEnv();process.env.MEDIA_VIDEO_ENABLED='true';process.env.SBP_ENABLED='false';
   const plan={amount_xtr:100,amount_rub:500,title:'Synthetic',description:'Neutral fixture',label:'Video',button_text:'Buy'};
-  process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,sku:'tg_base',days:14},{...plan,sku:'tg_full',tier:'full',days:30,amount_xtr:300,amount_rub:1500}]);
-  process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{...plan,sku:'tg_photo'}]);
-  process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...plan,sku:'tg_scene',feature_key:'scene_unlock'},{...plan,sku:'tg_video',feature_key:'video_unlock'},{...plan,sku:'tg_pass',feature_key:'video_pass',scene_unlock_upgrade:{amount_xtr:79,amount_rub:333,discount_percent:50}}]);
+  setMediaPlanFixture('subscriptions',[{...plan,sku:'tg_base',days:14},{...plan,sku:'tg_full',tier:'full',days:30,amount_xtr:300,amount_rub:1500}]);
+  setMediaPlanFixture('photos',[{...plan,sku:'tg_photo'}]);
+  setMediaPlanFixture('actions',[{...plan,sku:'tg_scene',feature_key:'scene_unlock'},{...plan,sku:'tg_video',feature_key:'video_unlock'},{...plan,sku:'tg_pass',feature_key:'video_pass',scene_unlock_upgrade:{amount_xtr:79,amount_rub:333,discount_percent:50}}]);
   const [{MediaCommerceDecisionService},{MediaCommerceRepository},{VideoCommerceRepository},{WebRepository}]=await Promise.all([
     import('../src/application/mediaCommerceDecision.js'),import('../src/application/mediaCommerceRepository.js'),import('../src/modules/media/videoRepository.js'),import('../src/modules/chats/webRepository.js')]);
   const db=postgres(url,{max:5,prepare:false,onnotice:()=>{}});t.after(()=>db.end());

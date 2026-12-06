@@ -6376,7 +6376,8 @@
           "credit_price": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 9007199254740991
+            "maximum": 2147483647,
+            "description": "Effective CRD amount for the offered subscription action or item."
           },
           "settlement_methods": {
             "type": "array",
@@ -6394,6 +6395,68 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/Money"
             }
+          },
+          "credit_original_price": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Regular CRD amount before the active CRD campaign."
+          },
+          "credit_promo_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Campaign applied to the CRD amount. promo_key refers to RUB."
+          },
+          "credit_upgrade": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "subscription_change",
+                  "base_sku",
+                  "price",
+                  "days"
+                ],
+                "properties": {
+                  "subscription_change": {
+                    "const": "upgrade"
+                  },
+                  "base_sku": {
+                    "type": "string"
+                  },
+                  "price": {
+                    "type": "object",
+                    "required": [
+                      "amount",
+                      "currency"
+                    ],
+                    "properties": {
+                      "amount": {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]*$"
+                      },
+                      "currency": {
+                        "const": "CRD"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "days": {
+                    "const": 30
+                  }
+                }
+              }
+            ],
+            "description": "CRD Base to Full offer, independent of the RUB upgrade."
           }
         },
         "required": [
@@ -6437,17 +6500,17 @@
               "min_base": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 9007199254740991
+                "maximum": 2147483647
               },
               "max_base": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 9007199254740991
+                "maximum": 2147483647
               },
               "registration_reward": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9007199254740991
+                "maximum": 2147483647
               },
               "quotes": {
                 "type": "object",
@@ -6456,7 +6519,10 @@
                   "properties": {
                     "currency": {
                       "type": "string",
-                      "pattern": "^[A-Z]{3}$"
+                      "enum": [
+                        "USD",
+                        "RUB"
+                      ]
                     },
                     "unit_minor": {
                       "type": "integer",
@@ -6464,21 +6530,55 @@
                       "maximum": 9007199254740991
                     },
                     "minor_digits": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 8
+                      "const": 2
                     },
-                    "bonus_percent": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 2147483647
+                    "custom_rounding": {
+                      "enum": [
+                        "none",
+                        "ceil_major"
+                      ],
+                      "description": "For custom RUB amounts, round up to a whole ruble after multiplying by unit_minor."
+                    },
+                    "packages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "base_credits": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 2147483647
+                          },
+                          "bonus_credits": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 2147483647
+                          },
+                          "total_credits": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 2147483647
+                          },
+                          "price": {
+                            "$ref": "#/components/schemas/Money"
+                          }
+                        },
+                        "required": [
+                          "base_credits",
+                          "bonus_credits",
+                          "total_credits",
+                          "price"
+                        ],
+                        "additionalProperties": false
+                      }
                     }
                   },
                   "required": [
                     "currency",
                     "unit_minor",
                     "minor_digits",
-                    "bonus_percent"
+                    "custom_rounding",
+                    "packages"
                   ],
                   "additionalProperties": false
                 }

@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -11,9 +12,9 @@ test('three ordinary free receipts survive a same-day scene reset', async t => {
   process.env.DATABASE_URL=url.href;
   process.env.MEDIA_VIDEO_ENABLED='false';
   const plan={sku:'daily-photo',amount_xtr:12,title:'Test',label:'Test',description:'Test',button_text:'Test'};
-  process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...plan,sku:'daily-scene',feature_key:'scene_unlock'}]);
-  process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([plan]);
-  process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,sku:'daily-base',days:30}]);
+  setMediaPlanFixture('actions',[{...plan,sku:'daily-scene',feature_key:'scene_unlock'}]);
+  setMediaPlanFixture('photos',[plan]);
+  setMediaPlanFixture('subscriptions',[{...plan,sku:'daily-base',days:30}]);
   const [{MediaCommerceDecisionService},{MediaCommerceRepository}] = await Promise.all([
     import('../src/application/mediaCommerceDecision.js'),import('../src/application/mediaCommerceRepository.js')
   ]);

@@ -1,9 +1,10 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installTestEnv } from "./testEnv.js";
 
 installTestEnv();
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON ??= JSON.stringify([
+setMediaPlanFixture('subscriptions',[
   {
     sku: "payment_plan_2",
     days: 14,
@@ -13,8 +14,8 @@ process.env.MEDIA_SUBSCRIPTION_PLANS_JSON ??= JSON.stringify([
     label: "text",
     button_text: "text",
   },
-]);
-process.env.MEDIA_PHOTO_PLANS_JSON ??= JSON.stringify([
+],true);
+setMediaPlanFixture('photos',[
   {
     sku: "payment_media_1",
     amount_xtr: 10,
@@ -23,8 +24,8 @@ process.env.MEDIA_PHOTO_PLANS_JSON ??= JSON.stringify([
     label: "text",
     button_text: "text",
   },
-]);
-process.env.MEDIA_ACTION_PLANS_JSON ??= JSON.stringify([
+],true);
+setMediaPlanFixture('actions',[
   {
     sku: "payment_action_1",
     feature_key: "fast_scene_skip",
@@ -34,7 +35,7 @@ process.env.MEDIA_ACTION_PLANS_JSON ??= JSON.stringify([
     label: "text",
     button_text: "text",
   },
-]);
+],true);
 
 const {
   TelegramStarsInvoiceError,

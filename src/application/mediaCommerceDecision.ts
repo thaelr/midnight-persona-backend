@@ -561,7 +561,7 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
             const quote=eligibleFullUpgrade(plan,plan.tier,nominal,false);
             if(!quote)return [];
             if(quote.amount_xtr<=0)return [];
-            return [{...plan,...quote,amount_rub:quote.amount_rub&&quote.amount_rub>0?quote.amount_rub:null,
+            return [{...plan,amount_xtr:quote.amount_xtr,base_sku:quote.base_sku,amount_rub:quote.amount_rub&&quote.amount_rub>0?quote.amount_rub:null,
               subscription_change:'upgrade' as const,upgrade_base_sku:quote.base_sku,
               upgrade_discount_percent:config.MEDIA_UPGRADE_DISCOUNT_PERCENT,
               description:renderUx(getMediaUxCopy().video?.full_upgrade_description,{description:plan.description})}];

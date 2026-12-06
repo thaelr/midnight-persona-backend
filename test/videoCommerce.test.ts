@@ -1,3 +1,4 @@
+import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installTestEnv, testTelegramUxCopy } from './testEnv.js';
@@ -6,9 +7,9 @@ import type { InteractionTokenRow } from '../src/mediaCommerceTypes.js';
 installTestEnv();
 process.env.MEDIA_VIDEO_ENABLED='true';
 const plan = {sku:'base',amount_xtr:100,amount_rub:230,title:'Base',description:'Диалоги и фотографии',label:'Plan',button_text:'Buy'};
-process.env.MEDIA_SUBSCRIPTION_PLANS_JSON=JSON.stringify([{...plan,days:7},{...plan,sku:'base_long',days:60},{...plan,sku:'full',tier:'full',days:30,amount_xtr:391,amount_rub:1279}]);
-process.env.MEDIA_PHOTO_PLANS_JSON=JSON.stringify([{...plan,sku:'photo'}]);
-process.env.MEDIA_ACTION_PLANS_JSON=JSON.stringify([{...plan,sku:'unlock',feature_key:'scene_unlock'},{...plan,sku:'video',feature_key:'video_unlock'},{...plan,sku:'pass',feature_key:'video_pass'}]);
+setMediaPlanFixture('subscriptions',[{...plan,days:7},{...plan,sku:'base_long',days:60},{...plan,sku:'full',tier:'full',days:30,amount_xtr:391,amount_rub:1279}]);
+setMediaPlanFixture('photos',[{...plan,sku:'photo'}]);
+setMediaPlanFixture('actions',[{...plan,sku:'unlock',feature_key:'scene_unlock'},{...plan,sku:'video',feature_key:'video_unlock'},{...plan,sku:'pass',feature_key:'video_pass'}]);
 process.env.SBP_ENABLED='false';
 const {config}=await import('../src/config.js');
 const {calculateFullUpgrade,roundUpgradePrice,resolveSubscriptionPlans}=await import('../src/modules/products/plans.js');
@@ -117,8 +118,8 @@ function setup(overrides:Partial<VideoContext>={}, paidSceneUnlockToken: string 
 }
 
 test('upgrade uses nominal Base separately per currency, no remaining-term factor',()=>{
-  assert.deepEqual(calculateFullUpgrade({amount_xtr:600,amount_rub:1600},{amount_xtr:200,amount_rub:700},10),{amount_xtr:369,amount_rub:819});
-  assert.deepEqual(calculateFullUpgrade({amount_xtr:100,amount_rub:10},{amount_xtr:100,amount_rub:20},0),{amount_xtr:0,amount_rub:0});
+  assert.deepEqual(calculateFullUpgrade({amount_xtr:600,amount_rub:1600},{amount_xtr:200,amount_rub:700},10),{amount_xtr:369,amount_rub:819,amount_crd:null,original_amount_crd:null});
+  assert.deepEqual(calculateFullUpgrade({amount_xtr:100,amount_rub:10},{amount_xtr:100,amount_rub:20},0),{amount_xtr:0,amount_rub:0,amount_crd:null,original_amount_crd:null});
 });
 test('ending 9 rounding is predictable and never undercharges positive raw value',()=>{
   for(const value of [0.01,1,8.9,9,9.0001,10,18.99,19,199.7,10000]){
@@ -130,7 +131,7 @@ test('Full discount retains precision until the final upgrade rounding',()=>{
   const old=config.MEDIA_FULL_DISCOUNT_PERCENT;config.MEDIA_FULL_DISCOUNT_PERCENT=17;
   try {const full=resolveSubscriptionPlans().find(plan=>plan.tier==='full')!;
     assert.equal(full.upgrade_full_amount_xtr,391*.83);
-    assert.deepEqual(calculateFullUpgrade(full,{amount_xtr:100,amount_rub:230},13),{amount_xtr:199,amount_rub:729});
+    assert.deepEqual(calculateFullUpgrade(full,{amount_xtr:100,amount_rub:230},13),{amount_xtr:199,amount_rub:729,amount_crd:null,original_amount_crd:null});
     assert.equal(resolveSubscriptionPlans().filter(plan=>plan.tier!=='full').length,2);
   }finally{config.MEDIA_FULL_DISCOUNT_PERCENT=old;}
 });
