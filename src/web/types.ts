@@ -9,9 +9,9 @@ export type WebChatSummary=WebChat & {last_message:WebMessage|null;unread_count:
 export type WebCharacter = { character_i: number; name: string; age: number | null; story_title: string | null; description: string; image_url: string | null; gallery_photo_url: string | null; gallery_photos?: string[]; menu_photo_url: string | null; scene_start_exposition_text: string | null; scene_start_greeting_text: string | null; fast_mode_scene_start_exposition_text: string | null; fast_mode_scene_start_greeting_text: string | null; modes: SceneMode[]; chat_code: string | null };
 export type WebOperation = { operation_id: string; event_id: string; status: string; action: WebAction; chat_code: string; client_message_id?:string; error_code?:string };
 export type WebQuickReplies = {scene_session_id:string;turn_no:number;options:(string|{option_index:number;reply_text:string;next_replies?:unknown[]|null})[]};
-export type WebMessage = { id: string; role: 'user' | 'assistant'; text: string; source: string; scene_session_id: string | null; turn_no: number; created_at: string; media_kind?: 'photo' | 'video'; media_id?: string; video_delivery_id?: string; photo_url?: string | null; client_message_id?: string };
+export type WebMessage = { id: string; role: 'user' | 'assistant'; text: string; source: string; scene_session_id: string | null; turn_no: number; created_at: string; media_kind?: 'photo' | 'video'; media_id?: string; video_delivery_id?: string; photo_url?: string | null; client_message_id?: string; opening_part?: 'exposition' | 'photo' | 'greeting' };
 export type WebEvent = { cursor: string; type: 'message' | 'scene' | 'operation_status' | 'quick_replies' | 'media_offer' | 'media_unlocked' | 'video_delivered'; data: Record<string, unknown>; created_at: string };
-export type WebDeliveryEvent = { event_id: string; user_id: string; chat_id: number; character_i: number; scene_mode: SceneMode; source: 'web'; action: WebAction; data: { user_message?: string; client_message_id: string; entry_mode?: 'fast_scene_skip'; payment_token?: string; feature_key?: 'fast_scene_skip' } };
+export type WebDeliveryEvent = { event_id: string; user_id: string; chat_id: number; character_i: number; scene_mode: SceneMode; source: 'web'; action: WebAction; daily_photo_limit?: number; credit_photo_policy?: true; data: { user_message?: string; client_message_id: string; entry_mode?: 'fast_scene_skip'; payment_token?: string; feature_key?: 'fast_scene_skip' } };
 export class InsufficientCreditsError extends Error {
   readonly code='insufficient_credits';
   constructor(readonly required:number,readonly current:number){super('insufficient_credits');}
@@ -33,7 +33,7 @@ export interface WebRepositoryContract {
   createChat(userId: string, characterId: number, mode: SceneMode, clientId: string): Promise<{ chat: WebChat; operation: WebOperation | null }>;
   getChat(userId: string, code: string): Promise<WebChat>;
   enqueue(userId: string, code: string, action: 'message' | 'reset', clientId: string, text?: string, sceneMode?: SceneMode, identity?:WebIdentity): Promise<WebOperation>;
-  history(userId: string, code: string, before?: string, limit?: number): Promise<{ messages: WebMessage[]; next_before: string | null; event_cursor?:string; quick_replies?:WebQuickReplies|null }>;
+  history(userId: string, code: string, before?: string, limit?: number): Promise<{ messages: WebMessage[]; scene_session_id?: string | null; next_before: string | null; event_cursor?:string; quick_replies?:WebQuickReplies|null }>;
   events(userId: string, code: string, after?: string, limit?: number, operationIds?:string[]): Promise<{ events: WebEvent[]; cursor: string; operations?:WebOperation[] }>;
   continuation(userId: string, code: string): Promise<{ offered: boolean; separator: string; messages: WebMessage[]; chat: WebChat }>;
 }

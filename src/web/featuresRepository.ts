@@ -2,7 +2,7 @@ import { telegramStatus, issueTelegramChallenge, telegramChallenge, completeTele
 import { businessResult } from './featureResult.js';
 import { sql } from '../db.js';
 import { WebError, type WebRepositoryContract } from './types.js';
-import { WEB_HISTORY_CTE } from './history.js';
+import { WEB_OWNED_HISTORY_CTE } from './history.js';
 import type { LinkChallenge, PublicationPage, VotingCampaign, WebFeaturesRepositoryContract } from './featuresTypes.js';
 
 type Row = Record<string, any>;
@@ -73,15 +73,16 @@ export class WebFeaturesRepository implements WebFeaturesRepositoryContract {
 
   async markRead(userId: string, code: string, messageId: string) {
     return this.query.begin(async tx => {
-      const chat = (await rows(tx, 'SELECT chat_id FROM public.chat_state WHERE user_id=$1 AND chat_code=$2 AND is_active FOR SHARE', [userId, code]))[0];
+      const chat = (await rows(tx, 'SELECT chat_id,active_scene_session_id FROM public.chat_state WHERE user_id=$1 AND chat_code=$2 AND is_active FOR SHARE', [userId, code]))[0];
       if (!chat) throw new WebError(404, 'chat_not_found');
-      const message = (await rows(tx, `${WEB_HISTORY_CTE} SELECT id,created_at::text AS created_at FROM history WHERE id=$2`, [String(chat.chat_id), messageId]))[0];
+      const message = (await rows(tx, `${WEB_OWNED_HISTORY_CTE} SELECT id,created_at::text AS created_at FROM history WHERE id=$3`, [String(chat.chat_id),chat.active_scene_session_id,messageId]))[0];
       if (!message) throw new WebError(404, 'message_not_found');
-      await rows(tx, `INSERT INTO app_private.web_activity(chat_id,last_read_at,last_read_message_id)
-        VALUES($1,$2::text::timestamptz,$3) ON CONFLICT(chat_id) DO UPDATE
+      await rows(tx, `${WEB_OWNED_HISTORY_CTE} INSERT INTO app_private.web_activity(chat_id,last_read_at,last_read_message_id)
+        VALUES($1,$3::text::timestamptz,$4) ON CONFLICT(chat_id) DO UPDATE
         SET last_read_at=EXCLUDED.last_read_at,last_read_message_id=EXCLUDED.last_read_message_id
-        WHERE (COALESCE(web_activity.last_read_at,'-infinity'::timestamptz),COALESCE(web_activity.last_read_message_id,''))<(EXCLUDED.last_read_at,EXCLUDED.last_read_message_id)`,
-      [String(chat.chat_id), message.created_at, message.id]);
+        WHERE (COALESCE(web_activity.last_read_at,'-infinity'::timestamptz),COALESCE(web_activity.last_read_message_id,''))<(EXCLUDED.last_read_at,EXCLUDED.last_read_message_id)
+          OR NOT EXISTS (SELECT 1 FROM history WHERE id=web_activity.last_read_message_id)`,
+      [String(chat.chat_id),chat.active_scene_session_id,message.created_at,message.id]);
       const current = (await rows(tx, 'SELECT last_read_message_id FROM app_private.web_activity WHERE chat_id=$1', [String(chat.chat_id)]))[0]!;
       return { last_read_message_id: String(current.last_read_message_id) };
     });

@@ -6,6 +6,17 @@ import { asJsonValue, parseJsonArray, parseJsonObject } from '../../mediaCommerc
 import type { CatalogRow, LoadMediaContextInput, LoadOfferStatsInput, MediaCatalogPhoto, QueryClient } from '../../mediaCommerceRepository/shared.js';
 import { MediaRepositoryContractError } from '../../mediaCommerceRepository/errors.js';
 
+const webSceneStartPaths = new Map([
+  ['432c8daa-25d0-49dc-8648-5ffb294b41c3','Vivian_fast_scenestart.webp'],
+  ['376f9970-5e99-4338-bd5e-1189c0ad856c','vivian_roleplay_scenestart.webp'],
+  ['021c2a53-14d0-4fdd-a068-17febd6e8c61','Yuffie_fast_scenestart.webp'],
+  ['8c612522-2d2a-4d5c-bd06-88d4036a256c','Yuffie_roleplay_scenestart.webp'],
+  ['8766c729-654b-4372-8a71-82af806405e3','Eva_fast_scenestart.webp'],
+  ['f1f1067a-42a6-419f-a6a7-cfbedcca5152','Eva_roleplay_scenestart.webp'],
+  ['2dc204a5-ba87-45fb-b1d8-61336d34705b','Nicole_fast_scenestart.webp'],
+  ['9eba4541-b895-44b4-8eed-4c333d0aaec6','Nicole_roleplay_scenestart.webp'],
+]);
+
 export class MediaCatalogRepository {
   constructor(private readonly query: QueryClient) {}
 
@@ -50,6 +61,11 @@ export class MediaCatalogRepository {
     }
 
     return `${config.MEDIA_STORAGE_BASE_URL.replace(/\/+$/u, "")}/storage/v1/object/public/${this.resolveBucketName(bucketName)}/${path}`;
+  }
+
+  resolveWebPhotoUrl(uuid: string, url: string | null, source: string, actionKind: string | null): string | null {
+    const path = source === 'web' && actionKind === 'scene_start' ? webSceneStartPaths.get(uuid.toLowerCase()) : undefined;
+    return path ? this.buildMediaAssetUrl('scenestarts', path) : url;
   }
 
   private hydrateCatalogRow<T extends CatalogRow>(row: T): T & { photo_url: string | null } {

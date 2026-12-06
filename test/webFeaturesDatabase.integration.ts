@@ -21,8 +21,12 @@ test('Web feature repositories use the actual isolated SQL contracts',async t=>{
  const {chat}=await accounts.createChat(user.id,1,'roleplay',randomUUID());
  const [state]=await db`SELECT chat_id FROM public.chat_state WHERE chat_code=${chat.chat_code}`;const chatId=Number(state!.chat_id);
  await t.test('unread and read cursor match durable history without timestamp-tie loss',async()=>{
-  const [first]=await db`INSERT INTO public.chat_messages(chat_id,sender_type,event_type,message_text,source,turn_no,seq_in_turn,created_at) VALUES(${chatId},'assistant','scene.start.greeting','Neutral one','web',1,1,clock_timestamp()-interval '2 minutes') RETURNING id,created_at::text`;
-  const [second]=await db`INSERT INTO public.chat_messages(chat_id,sender_type,event_type,message_text,source,turn_no,seq_in_turn,created_at) VALUES(${chatId},'assistant','scene.start.greeting','Neutral two','web',2,1,(SELECT created_at FROM public.chat_messages WHERE id=${first!.id})) RETURNING id`;
+  const scene='feature-history-'+randomUUID();
+  assert.deepEqual((await accounts.history(user.id,chat.chat_code)).messages,[]);
+  await db`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,character_i,scene_mode) VALUES(${chatId},${scene},1,'roleplay')`;
+  await db`UPDATE public.chat_state SET active_scene_session_id=${scene} WHERE chat_id=${chatId}`;
+  const [first]=await db`INSERT INTO public.chat_messages(chat_id,scene_session_id,sender_type,event_type,message_text,source,turn_no,seq_in_turn,created_at) VALUES(${chatId},${scene},'assistant','scene.start.greeting','Neutral one','web',1,1,clock_timestamp()-interval '2 minutes') RETURNING id,created_at::text`;
+  const [second]=await db`INSERT INTO public.chat_messages(chat_id,scene_session_id,sender_type,event_type,message_text,source,turn_no,seq_in_turn,created_at) VALUES(${chatId},${scene},'assistant','scene.start.greeting','Neutral two','web',2,1,(SELECT created_at FROM public.chat_messages WHERE id=${first!.id})) RETURNING id`;
   const before=(await features.summaries(user.id)).chats.find(c=>c.chat_code===chat.chat_code)!;
   assert.equal(before.unread_count,2);assert.ok(before.last_message);
   const ids=[`m:${first!.id}`,`m:${second!.id}`].sort();
@@ -34,6 +38,22 @@ test('Web feature repositories use the actual isolated SQL contracts',async t=>{
   assert.equal(after.unread_count,0);assert.equal(after.last_read_message_id,ids[1]);
   await assert.rejects(features.markRead(other.id,chat.chat_code,ids[1]!),{code:'chat_not_found'});
   await assert.rejects(features.markRead(user.id,chat.chat_code,'m:999999999999'),{code:'message_not_found'});
+  const next='feature-history-'+randomUUID();
+  await db`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,character_i,scene_mode) VALUES(${chatId},${next},1,'fast')`;
+  await db`UPDATE public.chat_state SET active_scene_session_id=${next} WHERE chat_id=${chatId}`;
+  await db`INSERT INTO public.chat_messages(chat_id,scene_session_id,sender_type,event_type,message_text,source,turn_no,seq_in_turn,created_at)
+    VALUES(${chatId},${next},'assistant','scene.start.exposition','New exposition','web',3,1,clock_timestamp()-interval '3 minutes'),
+     (${chatId},${next},'assistant','scene.start.greeting','New greeting','web',3,2,clock_timestamp()-interval '3 minutes')`;
+  const latest=await accounts.history(user.id,chat.chat_code,undefined,1);
+  assert.equal(latest.scene_session_id,next);assert.equal(latest.messages.length,1);assert.ok(latest.next_before);
+  const older=await accounts.history(user.id,chat.chat_code,latest.next_before!,1);
+  assert.equal(older.next_before,null);
+  assert.deepEqual(new Set([...older.messages,...latest.messages].map(message=>message.opening_part)),new Set(['exposition','greeting']));
+  const summary=(await features.summaries(user.id)).chats.find(c=>c.chat_code===chat.chat_code)!;
+  assert.equal(summary.last_message?.scene_session_id,next);assert.equal(summary.unread_count,2);assert.equal(summary.last_read_message_id,null);
+  await assert.rejects(features.markRead(user.id,chat.chat_code,ids[1]!),{code:'message_not_found'});
+  await features.markRead(user.id,chat.chat_code,latest.messages[0]!.id);
+  assert.equal((await features.summaries(user.id)).chats.find(c=>c.chat_code===chat.chat_code)!.unread_count,0);
  });
  await t.test('publications exclude scheduled content and use stable paginated identifiers',async()=>{
   const [p]=await db`SELECT app_private.publish_web_publication('{"en":"Neutral published"}','{"en":"Neutral body"}',clock_timestamp()) AS id`;

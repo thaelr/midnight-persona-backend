@@ -5,7 +5,7 @@ import { sql } from '../../db.js';
 import { config } from '../../config.js';
 import { MediaCatalogRepository } from '../media/catalogRepository.js';
 import { hydratePhotoEvents } from '../media/webMediaRepository.js';
-import { iso, WEB_HISTORY_CTE, WEB_SUMMARY_HISTORY_CTE, decodeHistoryCursor, encodeHistoryCursor, mapHistoryMessage } from '../../web/history.js';
+import { iso, WEB_HISTORY_CTE, WEB_OWNED_HISTORY_CTE, decodeHistoryCursor, encodeHistoryCursor, mapHistoryMessage } from '../../web/history.js';
 import type { WebDeliveryStore } from '../../web/delivery.js';
 import {eventSchema,quickRepliesSchema,parseStored} from '../../web/contracts.js';
 import type {WebQuickReplies} from '../../web/types.js';
@@ -45,13 +45,14 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
  async getCharacter(userId: string, characterId: number) {const c=(await this.listCharacters(userId)).find(x=>x.character_i===characterId);if(!c)throw new WebError(404,'character_not_found');return c;}
  async listChats(userId:string){return this.listChatSummaries(userId);}
  async listChatSummaries(userId:string):Promise<WebChatSummary[]>{
-  const result=await rows(this.query,`WITH owned_chats AS (${chatSelect} WHERE c.user_id=$1 AND c.character_i IS NOT NULL AND c.is_active),
-   ${WEB_SUMMARY_HISTORY_CTE},
+  const result=await rows(this.query,`WITH history_chats AS (${chatSelect} WHERE c.user_id=$1 AND c.character_i IS NOT NULL AND c.is_active),
+   ${WEB_HISTORY_CTE},
+   visible_read AS (SELECT a.* FROM app_private.web_activity a JOIN history h ON h.chat_id=a.chat_id AND h.id=a.last_read_message_id),
    latest AS (SELECT DISTINCT ON (chat_id) chat_id,to_jsonb(h)||jsonb_build_object('created_text',created_at::text) AS last_message FROM history h ORDER BY chat_id,created_at DESC,id DESC),
-   unread AS (SELECT h.chat_id,count(*)::int AS unread_count FROM history h LEFT JOIN app_private.web_activity a USING(chat_id)
+   unread AS (SELECT h.chat_id,count(*)::int AS unread_count FROM history h LEFT JOIN visible_read a USING(chat_id)
     WHERE h.role='assistant' AND (h.created_at,h.id)>(COALESCE(a.last_read_at,'-infinity'::timestamptz),COALESCE(a.last_read_message_id,'')) GROUP BY h.chat_id)
-   SELECT c.*,l.last_message,COALESCE(n.unread_count,0) AS unread_count,a.last_read_message_id FROM owned_chats c
-   LEFT JOIN latest l USING(chat_id) LEFT JOIN unread n USING(chat_id) LEFT JOIN app_private.web_activity a USING(chat_id) ORDER BY c.updated_at DESC`,[userId]);
+   SELECT c.*,l.last_message,COALESCE(n.unread_count,0) AS unread_count,a.last_read_message_id FROM history_chats c
+   LEFT JOIN latest l USING(chat_id) LEFT JOIN unread n USING(chat_id) LEFT JOIN visible_read a USING(chat_id) ORDER BY c.updated_at DESC`,[userId]);
   return result.map(row=>({...publicChat(row),last_message:row.last_message?mapHistoryMessage(row.last_message):null,unread_count:Number(row.unread_count),last_read_message_id:row.last_read_message_id??null}));
  }
  private async owned(db: DB,userId:string,code:string,lock=false): Promise<Row> {
@@ -101,8 +102,9 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    const admitted=await admitMessage(db,userId,Number(c.chat_id),'web',eventId,config.BUSINESS_TIME_ZONE,webMessageLimit(identity,limits));
    if(!admitted.allowed)throw new WebError(429,'turn_limit',webMessageQuota(identity,admitted.turnsToday,limits));
   }
-  const includeDailyPhotos=!config.webCredits.enabled && (action==='scene_start'||action==='reset');
-  const envelope:WebDeliveryEvent={event_id:eventId,user_id:userId,chat_id:Number(c.chat_id),character_i:Number(c.character_i),scene_mode:mode,source:'web',action,data,...(includeDailyPhotos?{daily_photo_limit:config.DAILY_FREE_LIMITS_JSON.photos}:{})};
+  const standardOpening=action==='scene_start'||action==='reset';
+  const photoPolicy=standardOpening?(config.webCredits.enabled?{credit_photo_policy:true as const}:{daily_photo_limit:config.DAILY_FREE_LIMITS_JSON.photos}):{};
+  const envelope:WebDeliveryEvent={event_id:eventId,user_id:userId,chat_id:Number(c.chat_id),character_i:Number(c.character_i),scene_mode:mode,source:'web',action,data,...photoPolicy};
   const r=(await rows(db,`INSERT INTO app_private.web_operations(event_id,user_id,chat_id,client_message_id,action,fingerprint,envelope) VALUES($1,$2,$3,$4,$5,$6,$7::text::jsonb) RETURNING *`,[eventId,userId,c.chat_id,clientId,action,fingerprint,JSON.stringify(envelope)]))[0]!;
   await rows(db,`INSERT INTO app_private.web_activity(chat_id,last_web_at) VALUES($1,now()) ON CONFLICT(chat_id) DO UPDATE SET last_web_at=EXCLUDED.last_web_at`,[c.chat_id]);
   return operation(r,c.chat_code);
@@ -116,15 +118,15 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    return this.insertOperation(tx,userId,c,action,clientId,mode,text,identity);
   });
  }
- async history(userId:string,code:string,before?:string,limit=50):Promise<{messages:WebMessage[];next_before:string|null;event_cursor:string;quick_replies:WebQuickReplies|null}>{
+ async history(userId:string,code:string,before?:string,limit=50):Promise<{messages:WebMessage[];scene_session_id:string|null;next_before:string|null;event_cursor:string;quick_replies:WebQuickReplies|null}>{
   return this.query.begin('isolation level repeatable read read only',async tx=>{
    const c=await this.owned(tx,userId,code),cursor=decodeHistoryCursor(before),size=Math.min(100,Math.max(1,limit));
-   const result=await rows(tx,WEB_HISTORY_CTE+` SELECT *,created_at::text AS created_text FROM history
-    WHERE ($2::text::timestamptz IS NULL OR (created_at,id)<($2::text::timestamptz,$3::text))
-    ORDER BY created_at DESC,id DESC LIMIT $4`,[c.chat_id,cursor?.[0]??null,cursor?.[1]??null,size+1]);
+   const result=await rows(tx,WEB_OWNED_HISTORY_CTE+` SELECT *,created_at::text AS created_text FROM history
+    WHERE ($3::text::timestamptz IS NULL OR (created_at,id)<($3::text::timestamptz,$4::text))
+    ORDER BY created_at DESC,id DESC LIMIT $5`,[c.chat_id,c.scene_session_id,cursor?.[0]??null,cursor?.[1]??null,size+1]);
    const selected=result.slice(0,size),last=selected.at(-1),catalog=new MediaCatalogRepository(tx as unknown as typeof sql);
    const media=await catalog.loadPhotosByUuid(selected.filter(row=>row.media_kind==='photo'&&row.media_id).map(row=>String(row.media_id)));
-   const messages=selected.reverse().map(row=>{const message=mapHistoryMessage(row);if(message.media_kind==='photo'&&message.media_id)message.photo_url=media.get(message.media_id)?.photo_url??null;return message;});
+   const messages=selected.reverse().map(row=>{const message=mapHistoryMessage(row);if(message.media_kind==='photo'&&message.media_id)message.photo_url=catalog.resolveWebPhotoUrl(message.media_id,media.get(message.media_id)?.photo_url??null,row.source,row.action_kind);return message;});
    const [snapshot]=await rows(tx,`SELECT (SELECT value::text FROM app_private.web_event_counters WHERE chat_id=$1) AS value,
     CASE WHEN q.data IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.chat_messages m WHERE m.chat_id=$1
       AND m.scene_session_id=$2 AND m.sender_type='user' AND m.direction='inbound'
@@ -137,7 +139,7 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    // A chat can exist before its scene starts; the counter still belongs to the
    // same read snapshot even when there is no quick-reply scene row yet.
    const counter=snapshot??(await rows(tx,'SELECT value::text FROM app_private.web_event_counters WHERE chat_id=$1',[c.chat_id]))[0];
-   return {messages,next_before:result.length>size&&last?encodeHistoryCursor(last):null,event_cursor:counter?.value??'0',quick_replies:quick};
+   return {messages,scene_session_id:c.scene_session_id,next_before:result.length>size&&last?encodeHistoryCursor(last):null,event_cursor:counter?.value??'0',quick_replies:quick};
   });
  }
  async events(userId:string,code:string,after='0',limit=100,operationIds:string[]=[]):Promise<{events:WebEvent[];cursor:string;operations:WebOperation[]}>{

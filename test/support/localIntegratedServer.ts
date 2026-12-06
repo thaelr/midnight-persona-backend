@@ -17,6 +17,8 @@ const handoff=process.env.LOCAL_FIXTURE_TELEGRAM_HANDOFF==='1';
 const creditMode=process.env.LOCAL_FIXTURE_CREDITS;
 const credit=creditMode==='on'||creditMode==='off';
 const g4=process.env.LOCAL_FIXTURE_COMMERCE==='1'||credit;
+const nativeOpening=process.env.LOCAL_FIXTURE_WEB_OPENING==='1';
+if(nativeOpening&&(creditMode!=='on'||!process.env.LOCAL_N8N_URL))throw new Error('Native Web opening requires credits and a local n8n worker');
 if(g4 && handoff)throw new Error('Select one local fixture mode');
 const allowedDatabases=credit?['/mp_v31_credit_gateway2_test']:g4?['/mp_v31_release_g4_commerce_test']:['/mp_v31_media_native_test','/mp_v31_credit_engine_test','/mp_v31_arch_native_product_test','/mp_v31_golden_acceptance_test',handoff?'/mp_v31_release_handoff_test':'/mp_v31_browser_test'];
 if(!['127.0.0.1','localhost'].includes(target.hostname)||!allowedDatabases.includes(target.pathname))throw new Error('Dedicated local browser database required');
@@ -41,6 +43,7 @@ if(credit){
  process.env.WEB_CREDIT_TOPUP_PROVIDERS='nowpayments';
  process.env.WEB_CREDIT_PACKAGES_JSON=JSON.stringify({...creditPackageFixture,max_base:10000});
 }
+if(nativeOpening)process.env.MEDIA_STORAGE_BASE_URL='https://scene-assets.example.test';
 installTestEnv();
 // Any accidentally reached external transport fails closed in this test process.
 const nativeFetch=globalThis.fetch;
@@ -53,6 +56,19 @@ const [{sql},{WebRepository},{WebFeaturesRepository},{LocalizationService},{Loca
  import('../../src/db.js'),import('../../src/modules/chats/webRepository.js'),import('../../src/web/featuresRepository.js'),import('../../src/localization.js'),import('../../src/localizationRepository.js'),import('../../src/server.js'),import('../../src/web/auth.js'),import('../../src/web/commerce.js'),import('../../src/modules/commerce/webPurchaseRepository.js'),import('../../src/payments/providers.js'),import('../../src/application/mediaCommerceDecision.js'),import('../../src/application/mediaCommerceRepository.js'),import('../../src/web/delivery.js'),
 ]);
 if(!credit)await sql`UPDATE public.characters SET name='Neutral character '||character_i::text,name_translations_json='{}',description='Neutral local fixture',description_translations_json='{"en":"Neutral local fixture","ru":"Нейтральная тестовая запись"}',gallery_photo_url=NULL,menu_photo_url=NULL,gallery_photo_urls_json='{}',menu_photo_urls_json='{}',scene_start_exposition_text='A neutral test room.',scene_start_greeting_text='Hello from the local fixture.',scene_start_exposition_translations_json='{"en":"A neutral test room.","ru":"Тестовая комната."}',scene_start_greeting_translations_json='{"en":"Hello from the local fixture.","ru":"Тестовое приветствие."}',fast_mode_scene_start_exposition_text='A neutral test room.',fast_mode_scene_start_greeting_text='Hello from the local fixture.',fast_mode_scene_start_exposition_translations_json='{"en":"A neutral test room.","ru":"Тестовая комната."}',fast_mode_scene_start_greeting_translations_json='{"en":"Hello from the local fixture.","ru":"Тестовое приветствие."}'`;
+if(nativeOpening){
+ for(const [entryType,id,exposition,greeting] of [
+  ['roleplay','376f9970-5e99-4338-bd5e-1189c0ad856c','The path passes a quiet garden.','Shall we walk through the garden?'],
+  ['fast','432c8daa-25d0-49dc-8648-5ffb294b41c3','The fountain is just ahead.','Shall we stop by the fountain?'],
+ ] as const){
+  await sql`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status)
+   VALUES(1,${id},'outside_close_standing_clothed_front','media_bucket',${entryType+'.png'},'ready') ON CONFLICT DO NOTHING`;
+  await sql`UPDATE public.character_scene_starts SET start_photo_uuids_json=${sql.json([id])},
+   exposition_translations_json=${sql.json({en:exposition,ru:exposition})},
+   greeting_translations_json=${sql.json({en:greeting,ru:greeting})}
+   WHERE character_i=1 AND entry_type=${entryType} AND preset_order=0`;
+ }
+}
 const repository=new WebRepository();
 const authId=process.env.LOCAL_FIXTURE_AUTH_ID??randomUUID();
 const telegramId=handoff?randomInt(5_000_000_000,9_000_000_000):null;

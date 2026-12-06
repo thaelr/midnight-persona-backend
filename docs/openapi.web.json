@@ -5509,6 +5509,10 @@
               "null"
             ]
           },
+          "opening_part": {
+            "type": "string",
+            "enum": ["exposition", "photo", "greeting"]
+          },
           "client_message_id": {
             "type": "string"
           }
@@ -5721,6 +5725,10 @@
       "History": {
         "type": "object",
         "properties": {
+          "scene_session_id": {
+            "type": "string",
+            "nullable": true
+          },
           "messages": {
             "type": "array",
             "items": {

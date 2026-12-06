@@ -91,16 +91,17 @@ export async function getOffers(query:typeof sql,userId:string,code:string,media
 export async function gallery(query:typeof sql,videos:WebVideoAccess,userId:string,code:string){
   const c=await loadWebCommerceContext(query,userId,code);
   const owned=await r(query,`WITH openings AS (
-   SELECT m.payload_json->>'uuid' AS media_id,m.created_at,m.chat_id,m.scene_session_id,m.source,
+   SELECT m.payload_json->>'uuid' AS media_id,m.created_at,m.chat_id,m.scene_session_id,m.source,m.payload_json->>'action_kind' AS action_kind,
     COALESCE(m.payload_json->>'action_kind','') IN ('scene_start','fast_scene_skip') AS is_start,
     row_number() OVER (PARTITION BY m.payload_json->>'uuid' ORDER BY m.created_at,m.id) AS ordinal
    FROM public.chat_messages m JOIN public.chat_state s USING(chat_id)
    JOIN public.media_catalog mc ON mc.uuid=m.payload_json->>'uuid' AND mc.character_i=$2
    WHERE s.user_id=$1 AND m.event_type=ANY($3::text[])
-  ) SELECT DISTINCT ON (media_id,chat_id,scene_session_id,source,is_start) media_id,created_at::text,chat_id,scene_session_id,source,is_start,ordinal=1 AS first_owned
+  ) SELECT DISTINCT ON (media_id,chat_id,scene_session_id,source,is_start) media_id,created_at::text,chat_id,scene_session_id,source,action_kind,is_start,ordinal=1 AS first_owned
     FROM openings WHERE ordinal=1 OR (chat_id=$4 AND source='web' AND NOT is_start)
     ORDER BY media_id,chat_id,scene_session_id,source,is_start,ordinal`,[userId,c.character_i,photoEvents,c.chat_id]);
-  const mediaById=await new MediaCatalogRepository(query).loadPhotosByUuid(owned.map(item=>String(item.media_id)));
+  const catalog=new MediaCatalogRepository(query);
+  const mediaById=await catalog.loadPhotosByUuid(owned.map(item=>String(item.media_id)));
   const panelOffers=await r(query,`SELECT o.media_id::text,o.sku,o.scene_session_id,o.created_at::text,o.conditions,${panelColumns}
    FROM app_private.web_media_offers o WHERE o.user_id=$1 AND o.chat_id=$2
    WINDOW panel AS (${panelWindow}) ORDER BY o.created_at,o.media_id`,[userId,c.chat_id]);
@@ -111,7 +112,7 @@ export async function gallery(query:typeof sql,videos:WebVideoAccess,userId:stri
    const panel=item.source==='web'&&!item.is_start&&String(item.chat_id)===String(c.chat_id)?bySceneAndPhoto.get(key):undefined;
    if(!panel&&!item.first_owned)return [];
    if(panel)represented.add(key);
-   return [{media_id:item.media_id,...(panel?{panel_id:panel.panel_id,panel_media_id:panel.panel_media_id,anchor_message_id:panel.anchor_message_id}:{}),media_kind:'photo',unlocked:true,created_at:iso(item.created_at),scene_session_id:item.scene_session_id,photo_url:mediaById.get(item.media_id)?.photo_url??null}];
+   return [{media_id:item.media_id,...(panel?{panel_id:panel.panel_id,panel_media_id:panel.panel_media_id,anchor_message_id:panel.anchor_message_id}:{}),media_kind:'photo',unlocked:true,created_at:iso(item.created_at),scene_session_id:item.scene_session_id,photo_url:catalog.resolveWebPhotoUrl(item.media_id,mediaById.get(item.media_id)?.photo_url??null,item.source,item.action_kind)}];
   });
   const offers=panelOffers.filter(row=>row.scene_session_id===c.scene_session_id&&!represented.has(JSON.stringify([row.scene_session_id,row.media_id])));
   const ownedIds=new Set(owned.map(item=>item.media_id));

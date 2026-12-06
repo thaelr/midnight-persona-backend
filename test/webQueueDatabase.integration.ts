@@ -214,3 +214,71 @@ test('actual PostgreSQL Web operation recovery and projection boundaries',async 
  await t.test('event cursors stay numerically ordered after the first double-digit cursor',async()=>{const o=await owner();await db`select app_private.web_publish(${o.chatId},'operation_status',jsonb_build_object('operation_id',gen_random_uuid(),'status','completed')) from generate_series(1,12)`;const all=await repo.events(o.userId,o.code,'0');assert.ok(all.events.length>=12);assert.deepEqual(all.events.map(e=>Number(e.cursor)),Array.from({length:all.events.length},(_,index)=>index+1));const remaining=await repo.events(o.userId,o.code,'1');assert.deepEqual(remaining.events.map(e=>e.cursor),all.events.slice(1).map(e=>e.cursor));assert.equal(all.cursor,all.events.at(-1)!.cursor);assert.equal((await repo.events(o.userId,o.code,all.cursor)).events.length,0);await db`delete from app_private.web_events where chat_id=${o.chatId} and cursor=5`;await assert.rejects(repo.events(o.userId,o.code,'0'),{code:'event_cursor_gap'});});
  await t.test('snapshot survives event retention, scopes operation recovery and consumes quick replies',async()=>{const o=await owner(),foreign=await owner(),op=await enqueue(o);await db`update app_private.web_operations set status='completed' where event_id=${op.event_id}`;const quick={scene_session_id:o.scene,turn_no:0,options:[{option_index:1,reply_text:'Neutral option',next_replies:null}]};await db`select app_private.web_publish(${o.chatId},'quick_replies',${JSON.stringify(quick)}::text::jsonb)`;const before=await repo.history(o.userId,o.code);assert.deepEqual(before.quick_replies,quick);await db`delete from app_private.web_events where chat_id=${o.chatId}`;const after=await repo.history(o.userId,o.code);assert.deepEqual(after.quick_replies,quick);assert.equal(after.event_cursor,before.event_cursor);await assert.rejects(repo.events(o.userId,o.code,'0'),{code:'event_cursor_gap'});const events=await repo.events(o.userId,o.code,after.event_cursor,100,[op.event_id]);assert.equal(events.operations[0]!.status,'completed');assert.equal(events.operations[0]!.client_message_id,op.client_message_id);assert.equal((await repo.events(foreign.userId,foreign.code,(await repo.history(foreign.userId,foreign.code)).event_cursor,100,[op.event_id])).operations.length,0);const next=await enqueue(o),c=await claim();assert.equal(c!.event.event_id,next.event_id);await ingest(c!.event);assert.equal((await repo.history(o.userId,o.code)).quick_replies,null);await db`update app_private.web_operations set status='stale' where event_id=${next.event_id}`;});
 });
+
+test('standard Web opening resolves authorized photos without replacing asset URLs in other contexts',async t=>{
+ const url=new URL(process.env.TEST_DATABASE_URL!);
+ assert.equal(url.hostname,'127.0.0.1');assert.ok(url.pathname.includes('test'));
+ process.env.DATABASE_URL=url.href;installTestEnv();installQueuePlans();
+ const [{WebRepository},{WebCommerceRepository},{MediaCatalogRepository},{config}]=await Promise.all([
+   import('../src/modules/chats/webRepository.js'),import('../src/modules/commerce/webPurchaseRepository.js'),
+   import('../src/modules/media/catalogRepository.js'),import('../src/config.js')]);
+ const db=postgres(url.href,{prepare:false,onnotice:()=>{}});t.after(()=>db.end());
+ const repo=new WebRepository(db),commerce=new WebCommerceRepository(db),catalog=new MediaCatalogRepository(db);
+ const paths={
+  '432c8daa-25d0-49dc-8648-5ffb294b41c3':'Vivian_fast_scenestart.webp',
+  '376f9970-5e99-4338-bd5e-1189c0ad856c':'vivian_roleplay_scenestart.webp',
+  '021c2a53-14d0-4fdd-a068-17febd6e8c61':'Yuffie_fast_scenestart.webp',
+  '8c612522-2d2a-4d5c-bd06-88d4036a256c':'Yuffie_roleplay_scenestart.webp',
+  '8766c729-654b-4372-8a71-82af806405e3':'Eva_fast_scenestart.webp',
+  'f1f1067a-42a6-419f-a6a7-cfbedcca5152':'Eva_roleplay_scenestart.webp',
+  '2dc204a5-ba87-45fb-b1d8-61336d34705b':'Nicole_fast_scenestart.webp',
+  '9eba4541-b895-44b4-8eed-4c333d0aaec6':'Nicole_roleplay_scenestart.webp',
+ };
+ const ordinary='https://assets.example.test/ordinary.png';
+ for(const [id,path] of Object.entries(paths)){
+   assert.ok(catalog.resolveWebPhotoUrl(id,ordinary,'web','scene_start')?.endsWith('/scenestarts/'+path));
+   assert.equal(catalog.resolveWebPhotoUrl(id,ordinary,'web','fast_scene_skip'),ordinary);
+   assert.equal(catalog.resolveWebPhotoUrl(id,ordinary,'web','photo_request'),ordinary);
+   assert.equal(catalog.resolveWebPhotoUrl(id,ordinary,'telegram','scene_start'),ordinary);
+ }
+ const previous=config.webCredits.enabled;config.webCredits.enabled=true;
+ t.after(()=>{config.webCredits.enabled=previous;});
+ const user=(await repo.bootstrap({auth_user_id:randomUUID(),is_anonymous:true,display_name:'Neutral opening test',locale:'en'})).user_id;
+ await repo.updateMe(user,{language:'en'});await repo.confirmAge(user);await repo.acceptTerms(user);
+ const {chat,operation}=await repo.createChat(user,1,'roleplay',randomUUID());assert.ok(operation);
+ const id='376f9970-5e99-4338-bd5e-1189c0ad856c',path=paths[id],signature='outside_close_standing_casual_front';
+ await db`INSERT INTO public.media_catalog(character_i,uuid,scene_hint,bucket_name,storage_path,status)
+  VALUES(1,${id},${signature},'media_bucket','old-start.png','ready') ON CONFLICT DO NOTHING`;
+ await db`UPDATE public.character_scene_starts SET start_photo_uuids_json=${db.json([id])},
+  exposition_translations_json='{"en":"Neutral opening exposition"}', greeting_translations_json='{"en":"Neutral welcome"}'
+  WHERE character_i=1 AND entry_type='roleplay' AND preset_order=0`;
+ const execute=async(eventId:string,credit=true)=>{
+  const [saved]=await db`SELECT envelope FROM app_private.web_operations WHERE event_id=${eventId}`;
+  assert.equal(saved!.envelope.credit_photo_policy??false,credit);
+  assert.equal(saved!.envelope.daily_photo_limit,credit?undefined:config.DAILY_FREE_LIMITS_JSON.photos);
+  const {credit_photo_policy:_,...wire}=saved!.envelope;
+  await db`SELECT app_private.web_start_scene(${db.json(wire)})`;
+ };
+ await execute(operation.event_id);
+ const before=await repo.history(user,chat.chat_code);
+ assert.deepEqual(new Set(before.messages.map(m=>m.opening_part)),new Set(['exposition','photo','greeting']));
+ assert.ok(before.messages.find(m=>m.opening_part==='photo')?.photo_url?.endsWith('/scenestarts/'+path));
+ const photo=(await commerce.gallery(user,chat.chat_code)).media.find(m=>m.media_id===id&&m.unlocked);
+ assert.ok(photo && 'photo_url' in photo && photo.photo_url?.endsWith('/scenestarts/'+path));
+ const reset=await repo.enqueue(user,chat.chat_code,'reset',randomUUID(),undefined,'roleplay');await execute(reset.event_id);
+ const after=await repo.history(user,chat.chat_code);assert.notEqual(after.scene_session_id,before.scene_session_id);
+ assert.ok(after.messages.every(m=>m.scene_session_id===after.scene_session_id));
+ assert.ok(after.messages.find(m=>m.opening_part==='photo')?.photo_url?.endsWith('/scenestarts/'+path));
+ const events=await repo.events(user,chat.chat_code,before.event_cursor,100,[operation.event_id,reset.event_id]);
+ assert.equal(events.cursor,after.event_cursor);assert.deepEqual(events.operations.map(row=>row.status),['completed','completed']);
+ assert.ok(events.events.some(event=>event.type==='scene'&&event.data.scene_session_id===after.scene_session_id));
+ assert.equal((await commerce.gallery(user,chat.chat_code)).media.filter(m=>m.media_id===id&&m.unlocked).length,1);
+ config.webCredits.enabled=false;
+ const legacy=await repo.enqueue(user,chat.chat_code,'reset',randomUUID(),undefined,'roleplay');
+ await execute(legacy.event_id,false);
+ const legacyPage=await repo.history(user,chat.chat_code);
+ const legacyPhoto=legacyPage.messages.find(m=>m.opening_part==='photo');
+ assert.ok(legacyPhoto?.photo_url?.endsWith('/scenestarts/'+path));
+ const [nav]=await db`SELECT event_type FROM public.chat_messages WHERE id=${legacyPhoto!.id.slice(2)}::bigint`;
+ assert.equal(nav!.event_type,'media.photo.viewed.nav');
+});
