@@ -29,10 +29,11 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   null,undefined,undefined,{async getTelegramCopy(){return testTelegramUxCopy;}});
  const secret='synthetic-credit-contract';
  let creates=0;
+ let lastCheckout:Record<string,unknown>={};
  const provider=new NowPaymentsProvider({apiKey:'fixture',ipnSecret:secret,callbackUrl:'https://fixture.invalid/ipn',
   successUrl:'https://fixture.invalid/ok',cancelUrl:'https://fixture.invalid/cancel',fetchImpl:async(_url,init)=>{
    if(!init?.body)throw new Error('Fixture lookup unavailable');
-   const request=JSON.parse(String(init.body));creates++;
+   const request=JSON.parse(String(init.body));lastCheckout=request;creates++;
    return Response.json({...request,id:String(randomInt(100000000,999999999)),invoice_url:'https://nowpayments.io/payment/fixture'});
   }});
  const {PaymentWingsProvider}=await import('../src/payments/paymentwings.js');
@@ -84,7 +85,7 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
  const invoiceEvent=async(order:string)=>{
   const p=await repo.getById(order);assert.ok(p?.external_invoice_id);
   return {invoice_id:p.external_invoice_id,payment_id:String(randomInt(1000000000,1999999999)),order_id:order,
-   payment_status:'finished',price_amount:p.quote.amount,price_currency:'usd',pay_amount:'0.10',actually_paid:'0.10',pay_currency:'btc'};
+   payment_status:'finished',price_amount:p.quote.amount,price_currency:p.quote.currency.toLowerCase(),pay_amount:'0.10',actually_paid:'0.10',pay_currency:'btc'};
  };
  const ipn=(body:Awaited<ReturnType<typeof invoiceEvent>>)=>http('/web/commerce/nowpayments/ipn','',body,createHmac('sha512',secret).update(canonicalNowPaymentsJson(body)).digest('hex'));
  const spend=(sku='credit_test_base',amount=70)=>({sku,client_message_id:randomUUID(),settlement:'credits',expected_price:{amount:String(amount),currency:'CRD'}});
@@ -175,6 +176,46 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
    await accounts.bootstrap(existing.id);
    assert.deepEqual((await rows(existing.user)).map(row=>row.amount),[original]);
   }finally{settings.enabled=true;settings.registrationReward=original;}
+ });
+ await t.test('new hosted top-ups freeze USDT amounts and grant bonuses only for packages',async()=>{
+  const user=await setup();
+  let balance=200;
+  for(const [mode,amount,credits,bonus] of [['package','4.99',500,50],['custom','5.00',500,0]] as const){
+   const body={sku:'credit_topup',client_message_id:randomUUID(),settlement:'external',provider:'nowpayments',
+    topup_mode:mode,expected_price:{amount,currency:'USDT'},expected_bonus_credits:bonus,
+    ...(mode==='package'?{topup_credits:credits}:{topup_payment:{amount,currency:'USDT'}})};
+   const result=await request(user.key,body);
+   assert.equal(result.status,202,JSON.stringify(result.data));
+   assert.equal(result.data.status,'pending');
+   assert.deepEqual({currency:lastCheckout.price_currency,amount:Number(lastCheckout.price_amount),fixed:lastCheckout.is_fixed_rate,fee:lastCheckout.is_fee_paid_by_user},
+    {currency:'usdt',amount:Number(amount),fixed:true,fee:false});
+   const [stored]=await db`SELECT t.token,t.amount,t.currency,t.payload_json->>'amount_unit' AS token_unit,
+    p.quote->>'amount' AS quoted,p.quote#>>'{payload,amount_unit}' AS quote_unit,p.quote->>'currency' AS quoted_currency
+    FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token
+    WHERE p.purchase_id=${result.data.purchase_id}`;
+   assert.ok(stored);
+   assert.deepEqual([stored.amount,stored.currency,stored.token_unit,Number(stored.quoted),stored.quote_unit,stored.quoted_currency],
+    [Math.round(Number(amount)*100),'USDT','minor',Number(amount),'minor','USDT']);
+   if(mode==='package'){
+    const constraint={code:'23514',constraint_name:'interaction_tokens_invoice_payment_fields_check'};
+    await assert.rejects(db`UPDATE public.interaction_tokens SET payment_source='paymentwings' WHERE token=${stored.token}`,constraint);
+    await assert.rejects(db`UPDATE public.interaction_tokens SET payload_json=payload_json-'source' WHERE token=${stored.token}`,{code:'23514',constraint_name:'interaction_token_scope'});
+    await assert.rejects(db`UPDATE public.interaction_tokens SET payload_json=payload_json-'amount_unit' WHERE token=${stored.token}`,constraint);
+   }
+   const event=await invoiceEvent(result.data.purchase_id);
+   assert.equal((await ipn({...event,price_currency:'usd'})).status,409);
+   assert.equal((await ipn({...event,price_amount:String(stored.amount)})).status,409);
+   assert.equal((await ent(user.key)).data.credit_balance,balance);
+   const settled=await ipn(event);
+   assert.equal(settled.status,200,JSON.stringify(settled.data));
+   assert.equal(settled.data.status,'fulfilled');
+   await ipn(event);
+   balance+=credits+bonus;
+  }
+  assert.equal((await ent(user.key)).data.credit_balance,balance);
+  const rejected=await request(guest.key,{sku:'credit_test_base',client_message_id:randomUUID(),settlement:'external',provider:'nowpayments'});
+  assert.equal(rejected.status,403);
+  assert.equal(rejected.data.error,'registration_required');
  });
  await t.test('topup catalog follows the exact Web locale while explicit supported requests and outstanding receipts survive a language change',async()=>{
   const user=await setup();

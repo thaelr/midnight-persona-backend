@@ -9,9 +9,10 @@ export type WebCommerceRoutesOptions={authenticator:WebAuthenticator;repository:
 const chatCode=z.string().regex(/^c[a-z0-9]{7}$/);
 const clientId=z.string().trim().min(1).max(128);
 const providerId=z.string().regex(/^[a-z][a-z0-9_]{0,31}$/);
+const paymentAmount=z.object({amount:z.string().regex(/^(0|[1-9]\d{0,12})(\.\d{1,2})?$/),currency:z.enum(['RUB','USD','USDT'])}).strict();
 const confirmation={
  settlement:z.enum(['credits','external']).optional(),
- expected_price:z.object({amount:z.string().regex(/^(0|[1-9]\d{0,12})(\.\d{1,2})?$/),currency:z.enum(['CRD','RUB','USD'])}).strict().optional(),
+ expected_price:z.object({amount:z.string().regex(/^(0|[1-9]\d{0,12})(\.\d{1,2})?$/),currency:z.enum(['CRD','RUB','USD','USDT'])}).strict().optional(),
  expected_bonus_credits:z.number().int().nonnegative().safe().optional(),
  expected_scene_session_id:z.string().min(1).max(128).optional(),expected_variant:z.string().min(1).max(120).optional()
 };
@@ -40,7 +41,7 @@ export function registerWebCommerceRoutes(app:FastifyInstance,options:WebCommerc
    return options.commerce.receiptByClient(user(request),input.client_message_id);
   });
   scope.post('/web/commerce/purchases',async(request,reply)=>{
-   const input=z.object({client_message_id:clientId,chat_code:chatCode.optional(),...confirmation,topup_credits:z.number().int().min(1).max(2147483647).optional(),sku:z.string().trim().min(1).max(120),provider:providerId.optional(),media_id:z.string().uuid().optional(),video_id:z.string().uuid().optional(),subscription_change:z.enum(['renew','upgrade']).optional()}).strict().parse(request.body);
+   const input=z.object({client_message_id:clientId,chat_code:chatCode.optional(),...confirmation,topup_mode:z.enum(['package','custom']).optional(),topup_payment:paymentAmount.optional(),topup_credits:z.number().int().min(1).max(2147483647).optional(),sku:z.string().trim().min(1).max(120),provider:providerId.optional(),media_id:z.string().uuid().optional(),video_id:z.string().uuid().optional(),subscription_change:z.enum(['renew','upgrade']).optional()}).strict().parse(request.body);
    return reply.status(202).send(await options.commerce.purchase(user(request),input,identities.get(request)));
   });
   scope.get('/web/commerce/purchases/:purchase_id',async request=>{const p=z.object({purchase_id:z.string().uuid()}).strict().parse(request.params);return options.commerce.status(user(request),p.purchase_id);});

@@ -39,26 +39,29 @@ function fixture(){
  const providers={list:()=>['test'],get:()=>({id:'test'})} as unknown as PaymentProviderRegistry;
  const decisions={webProductPlans:async()=>plans} as unknown as MediaCommerceDecisionService;
  const accounts={getMe:async()=>({age_confirmed_at:'2026-01-01',terms_accepted_at:'2026-01-01'})} as unknown as WebRepositoryContract;
- return {repo,service:new WebCommerceService(repo as unknown as WebCommerceRepository,providers,decisions,accounts),snapshot:()=>saved!};
+ const service=new WebCommerceService(repo as unknown as WebCommerceRepository,providers,decisions,accounts);
+ const proof={auth_user_id:'auth',is_anonymous:false,display_name:null,locale:null,auth_methods:['email' as const]};
+ const checkout=(userId:string,input:Parameters<typeof service.purchase>[1])=>service.purchase(userId,input,proof);
+ return {repo,service,checkout,snapshot:()=>saved!};
 }
 test('Web video checkout freezes server-selected video, scene and source photo panel; repeat returns same operation',async()=>{
  const f=fixture();const input={client_message_id:'buy-1',chat_code:context.chat_code,sku:'video',provider:'test',media_id:photo};
- const first=await f.service.purchase('u0000001',input),second=await f.service.purchase('u0000001',input);
+ const first=await f.checkout('u0000001',input),second=await f.checkout('u0000001',input);
  assert.deepEqual(second,first);assert.equal(f.snapshot().quote.video_id,video);assert.equal(f.snapshot().quote.panel_id,-10);assert.equal(f.snapshot().quote.scene_session_id,'scene-a');
  assert.equal(f.snapshot().quote.requested_photo_uuid,photo);assert.equal(f.snapshot().quote.source_photo_uuid,photo);
  assert.equal(f.snapshot().quote.media_signature,'lounge_close_sitting_dress_front');
  assert.equal(f.snapshot().quote.video_media_signature,'lounge_close_standing_dress_front');
  assert.equal('storage_path' in first,false);
- await assert.rejects(f.service.purchase('u0000001',{...input,media_id:video}),e=>e instanceof WebError&&e.code==='idempotency_conflict');
+ await assert.rejects(f.checkout('u0000001',{...input,media_id:video}),e=>e instanceof WebError&&e.code==='idempotency_conflict');
 });
 test('Web rejects one-video purchase without photo and rejects duplicate entitlement purchase',async()=>{
- const f=fixture();await assert.rejects(f.service.purchase('u0000001',{client_message_id:'x',chat_code:context.chat_code,sku:'video',provider:'test'}),e=>e instanceof WebError&&e.code==='media_id_required');
+ const f=fixture();await assert.rejects(f.checkout('u0000001',{client_message_id:'x',chat_code:context.chat_code,sku:'video',provider:'test'}),e=>e instanceof WebError&&e.code==='media_id_required');
  f.repo.videos.context=async()=>({video:{video_id:video,bucket_name:'private',storage_path:'x.mp4',requested_photo_uuid:photo,source_photo_uuid:photo,media_signature:'lounge_close_standing_dress_front',source_photo_bucket_name:'media_bucket',source_photo_storage_path:'x.jpg'},full_active:true,video_pass_active:false,scene_active:true,panel_delivered:false});
- await assert.rejects(f.service.purchase('u0000001',{client_message_id:'y',chat_code:context.chat_code,sku:'video',provider:'test',media_id:photo}),e=>e instanceof WebError&&e.code==='video_already_available');
+ await assert.rejects(f.checkout('u0000001',{client_message_id:'y',chat_code:context.chat_code,sku:'video',provider:'test',media_id:photo}),e=>e instanceof WebError&&e.code==='video_already_available');
 });
 test('Web upgrade subtracts nominal Base and freezes independent discounts without time proration',async(t)=>{
  const old=config.MEDIA_UPGRADE_DISCOUNT_PERCENT;config.MEDIA_UPGRADE_DISCOUNT_PERCENT=20;t.after(()=>{config.MEDIA_UPGRADE_DISCOUNT_PERCENT=old;});
- const f=fixture();await f.service.purchase('u0000001',{client_message_id:'upgrade',chat_code:context.chat_code,sku:'full',provider:'test',subscription_change:'upgrade'});
+ const f=fixture();await f.checkout('u0000001',{client_message_id:'upgrade',chat_code:context.chat_code,sku:'full',provider:'test',subscription_change:'upgrade'});
  assert.equal(f.snapshot().quote.amount,'449');assert.equal(f.snapshot().quote.amount_xtr,49);assert.equal(f.snapshot().quote.subscription_days,30);
  assert.equal(f.snapshot().quote.payload?.base_sku,'base');assert.equal(f.snapshot().quote.payload?.subscription_change,'upgrade');
 });
@@ -72,9 +75,9 @@ test('free feature redemption accepts no fictitious payment provider and otherwi
  f.service.decisions.webProductPlans=async()=>[{sku:'unlock',kind:'feature',feature_key:'scene_unlock',title:'Scene',description:'Scene access',amount_rub:200,amount_xtr:20,original_amount_rub:200,promo_key:null}];
  f.repo.redeemFreeFeature=async()=>({available:true,fulfilled:true,feature_key:'scene_unlock'} as any);
  const input={client_message_id:'free',chat_code:context.chat_code,sku:'unlock'};
- const result=await f.service.purchase('u0000001',input);assert.ok('available' in result&&result.available);assert.equal(f.snapshot(),undefined);
+ const result=await f.checkout('u0000001',input);assert.ok('available' in result&&result.available);assert.equal(f.snapshot(),undefined);
  f.repo.redeemFreeFeature=async()=>({available:false});
- await assert.rejects(f.service.purchase('u0000001',{...input,client_message_id:'paid'}),e=>e instanceof WebError&&e.code==='payment_required');
+ await assert.rejects(f.checkout('u0000001',{...input,client_message_id:'paid'}),e=>e instanceof WebError&&e.code==='payment_required');
 });
 
 test('Web semantic translations use real plan duration and cannot be overridden by inherited Russian SKU copy',async()=>{

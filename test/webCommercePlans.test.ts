@@ -65,10 +65,11 @@ test("package prices and credits are exact per provider; custom top-up rounds on
     [500,50,550,'4.99'],[1000,200,1200,'9.99'],[2000,500,2500,'19.99'],[5000,2000,7000,'49.99'],
   ]);
   assert.deepEqual(quotes.sbp!.packages.map(pack=>pack.price.amount),['399','799','1599','3999']);
-  assert.deepEqual(quotes.paymentwings!.packages,packages);
+  assert.equal(quotes.nowpayments!.currency,'USDT');
+  assert.deepEqual(quotes.paymentwings!.packages,packages.map(pack=>({...pack,price:{...pack.price,currency:'USD'}})));
   for(const provider of settings.topupProviders) {
     for(const pack of quotes[provider]!.packages) {
-      const order=topupQuote(pack.base_credits,provider,[...settings.topupProviders]);
+      const order=topupQuote(pack.base_credits,provider,[...settings.topupProviders],'package');
       assert.deepEqual([order.amount,order.currency,order.payload?.bonus_credits],[pack.price.amount,pack.price.currency,pack.bonus_credits]);
       assert.equal(invoiceAmount(order), provider==='sbp'?pack.price.amount:pack.price.amount.replace('.',''));
     }
@@ -78,6 +79,17 @@ test("package prices and credits are exact per provider; custom top-up rounds on
     assert.equal(quote.amount,amount);
     assert.equal(quote.payload?.bonus_credits,0);
   }
+  assert.equal(topupQuote(500,'nowpayments',['nowpayments']).currency,'USD');
+  for (const [provider,currency,amount,credits] of [
+    ['sbp','RUB','99',124],['nowpayments','USDT','1.99',199],['paymentwings','USD','4.99',499],['paymentwings','USD','5',500],
+  ] as const) {
+    const quote=topupQuote(undefined,provider,[provider],'custom',{amount,currency});
+    assert.equal(Number(quote.amount),Number(amount));
+    assert.equal(quote.currency,currency);
+    assert.deepEqual([quote.payload?.base_credits,quote.payload?.bonus_credits],[credits,0]);
+  }
+  assert.throws(()=>topupQuote(undefined,'sbp',['sbp'],'custom',{amount:'99.50',currency:'RUB'}),{code:'invalid_topup_amount'});
+  assert.throws(()=>topupQuote(undefined,'nowpayments',['nowpayments'],'custom',{amount:'1.98',currency:'USDT'}),{code:'invalid_topup_amount'});
   assert.throws(()=>topupQuote(99,'sbp',['sbp']),{code:'invalid_topup_quantity'});
 });
 
@@ -117,4 +129,22 @@ test("currency-specific promotions expire independently of base prices and top-u
   const full={amount_xtr:300,amount_rub:1800,amount_crd:1500};
   assert.equal(calculateFullUpgrade(full,nominal,25).amount_crd,1009);
   assert.equal(calculateFullUpgrade(full,nominal,25,25).amount_crd,759);
+});
+
+test("VideoPass and its scene upgrade apply independent CRD promotions", async (t) => {
+  const {resolveVideoPassPlan}=await import("../src/modules/products/plans.js");
+  t.mock.timers.enable({apis:["Date"],now:Date.UTC(2026,11,6)});
+  const oldActions=config.MEDIA_ACTION_PLANS_JSON,oldPromos=config.MEDIA_PROMOTIONS_JSON;
+  t.after(()=>{config.MEDIA_ACTION_PLANS_JSON=oldActions;config.MEDIA_PROMOTIONS_JSON=oldPromos;});
+  config.MEDIA_ACTION_PLANS_JSON=[...oldActions,{...plan,sku:'video_pass',feature_key:'video_pass',amount_crd:400,
+    scene_unlock_upgrade:{amount_xtr:100,amount_rub:600,amount_crd:250,discount_percent:25}}];
+  const active={starts_at:'2026-12-05T00:00:00Z',ends_at:'2026-12-07T00:00:00Z'};
+  config.MEDIA_PROMOTIONS_JSON=[
+    {...active,promo_key:'pass_offer',items:[{sku:'video_pass',promo_amount_crd:320}]},
+    {...active,promo_key:'upgrade_offer',items:[{sku:'video_pass',scene_unlock_upgrade:{promo_amount_crd:220}}]},
+  ];
+  const pass=resolveVideoPassPlan(null)!,upgrade=resolveVideoPassPlan('already-paid')!;
+  assert.deepEqual([pass.amount_crd,pass.original_amount_crd,pass.promo_key_crd],[320,400,'pass_offer']);
+  assert.deepEqual([upgrade.amount_crd,upgrade.original_amount_crd,upgrade.promo_key_crd],[220,250,'upgrade_offer']);
+  assert.deepEqual([upgrade.amount_xtr,upgrade.amount_rub],[75,450]);
 });

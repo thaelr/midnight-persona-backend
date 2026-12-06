@@ -4,7 +4,7 @@ Gateway reads three JSON variables when it starts. Keep the previous deployment 
 
 ## Railway variables
 
-`WEB_CREDIT_PACKAGES_JSON` uses cents and kopecks. The optional `max_base` retains a lower existing cap. Set it only if the previous `WEB_CREDIT_TOPUP_MAX` had an explicit value. If that cap is below 5000, resolve the conflict with the 5000-credit package before deployment.
+`WEB_CREDIT_PACKAGES_JSON` uses cents and kopecks. For new Web top-ups, `custom_unit_minor` also accepts `USDT` in hundredths of a USDT. `minimum_payment_minor` sets the lower bound for custom payments by provider (499 for PaymentWings, 9900 for SBP, 199 for NOWPayments by default). The hosted checkout can apply its own fee or network minimum. Apply the MP-DB Web NOWPayments USDT migration before enabling the new Gateway and Web checkout. The invoice token stores hundredths of a USDT, while the immutable quote and signed provider proof store the amount in USDT. The optional `max_base` retains a lower existing cap. Set it only if the previous `WEB_CREDIT_TOPUP_MAX` had an explicit value. If that cap is below 5000, resolve the conflict with the 5000-credit package before deployment.
 
 ```json
 {

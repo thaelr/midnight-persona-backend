@@ -5,7 +5,7 @@ import {MediaEventRepository} from '../media/mediaEventRepository.js';
 import { compareDecimals, normalizeDecimal, type ProviderCheckout, type ProviderPayment } from '../../payments/providers.js';
 import {MediaCommerceRepository} from '../../application/mediaCommerceRepository.js';
 import {resolveWebProductPlans,webProductPrice} from '../products/webProductPlans.js';
-import {invoiceAmount,topupQuote} from '../products/creditPricing.js';
+import {invoiceAmount,topupQuote,type TopupMode} from '../products/creditPricing.js';
 import {verifiedMethods} from '../accounts/verifiedIdentity.js';
 import {WebError,InsufficientCreditsError,type WebIdentity} from '../../web/types.js';
 import type {WebCommerceContext,WebCommerceQuote,WebPurchase,WebMediaOffer} from '../../web/commerceTypes.js';
@@ -104,7 +104,7 @@ export class WebCommerceRepository {
    // attached this client ID and fulfilled the checkout while this call waited.
    const alias=(await r(tx,"SELECT p.* FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token WHERE p.user_id=$1 AND (p.client_id=$2 OR t.payload_json->'web_client_ids' ? $2)",[userId,clientId]))[0];
    if(alias){if(alias.fingerprint!==fingerprint||alias.provider!==provider||alias.quote.video_id!==quote.video_id)throw new WebError(409,'idempotency_conflict');return {purchase:asPurchase(alias),created:false};}
-   if(quote.kind==='credit_topup'||provider==='credits')await this.requireOwner(tx,userId,identity);
+   await this.requireOwner(tx,userId,identity);
    if(quote.kind!=='credit_topup'&&quote.kind!=='subscription'&&!current)throw new WebError(400,'chat_required');
    if(current&&(current.chat_id!==quote.chat_id||(quote.kind!=='subscription'&&current.scene_session_id!==quote.scene_session_id)))throw new WebError(409,'stale_scene');
    if(quote.kind==='subscription'){
@@ -163,9 +163,11 @@ export class WebCommerceRepository {
     }
    }
    if(quote.kind==='credit_topup'){
-    const currentQuote=topupQuote(Number(quote.payload?.base_credits),provider,[provider]);
+    const mode=quote.payload?.topup_mode as TopupMode|undefined;
+    const payment=mode==='custom'?{amount:quote.amount,currency:quote.currency}:undefined;
+    const currentQuote=topupQuote(mode==='custom'?undefined:Number(quote.payload?.base_credits),provider,[provider],mode,payment);
     if(currentQuote.currency!==quote.currency || currentQuote.amount!==quote.amount ||
-      currentQuote.payload?.bonus_credits!==quote.payload?.bonus_credits)throw new WebError(409,'price_changed');
+      currentQuote.payload?.bonus_credits!==quote.payload?.bonus_credits || currentQuote.payload?.base_credits!==quote.payload?.base_credits)throw new WebError(409,'price_changed');
    }else if(quote.settlement){
     const query=tx as unknown as typeof sql;
     const plans=await resolveWebProductPlans(new MediaCommerceRepository(query),new VideoCommerceRepository(query),quote.chat_id);

@@ -26,9 +26,12 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
  const decisions=new MediaCommerceDecisionService(new MediaCommerceRepository(db),{async createStarsInvoice(){throw new Error('Forbidden external call');}},null,new VideoCommerceRepository(db),undefined,{async getTelegramCopy(){return testTelegramUxCopy;}});
  const provider={id:'test_video',platforms:['web' as const],async create(input:any){return {external_id:'external-'+input.order_id,external_kind:'payment' as const,checkout_url:'https://example.invalid/pay',expires_at:null};},verifyNotification(raw:string){return JSON.parse(raw);}};
  const service=new WebCommerceService(repo,new PaymentProviderRegistry([provider]),decisions,accounts);
+ const proofs=new Map<string,NonNullable<Parameters<typeof service.purchase>[2]>>();
+ const checkout=(userId:string,input:Parameters<typeof service.purchase>[1],proof=proofs.get(userId))=>service.purchase(userId,input,proof);
  const owner=async(confirmed=false)=>{
   const identity={auth_user_id:randomUUID(),is_anonymous:false,display_name:'Video fixture',locale:'en',...(confirmed?{auth_methods:['email' as const]}:{})};
   const userId=(await accounts.bootstrap(identity)).user_id;
+  proofs.set(userId,{...identity,auth_methods:['email']});
   await accounts.updateMe(userId,{language:'en'});
   await accounts.confirmAge(userId);await accounts.acceptTerms(userId);
   const created=await accounts.createChat(userId,1,'roleplay',randomUUID());
@@ -103,7 +106,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   try{
    for(const [sku,price,reason] of [['test_base_video',750,'subscription'],['test_scene_unlock',200,'scene_pass']] as const){
     const o=await owner(true),m=await media(o,false);
-    const purchase=await service.purchase(o.userId,{sku,client_message_id:randomUUID(),settlement:'credits',
+    const purchase=await checkout(o.userId,{sku,client_message_id:randomUUID(),settlement:'credits',
      expected_price:{amount:String(price),currency:'CRD'},...(reason==='scene_pass'?{chat_code:o.code,expected_scene_session_id:o.scene}:{})},o.identity);
     assert.ok('purchase_id' in purchase && purchase.status==='fulfilled');
     for(let attempt=0;attempt<2;attempt++){
@@ -132,7 +135,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
     const item=(await service.catalog(o.userId,context.chat_code)).products.find(product=>product.sku===sku);
     assert.ok(item && item.kind!=='credit_topup');
     assert.equal(item.credit_price,amount);
-    const receipt=await service.purchase(o.userId,{...context,sku,settlement:'credits',client_message_id:randomUUID(),
+    const receipt=await checkout(o.userId,{...context,sku,settlement:'credits',client_message_id:randomUUID(),
       expected_price:{amount:String(amount),currency:'CRD'}},o.identity);
     assert.ok('purchase_id' in receipt);
     assert.deepEqual(receipt.price,{amount:String(amount),currency:'CRD'});
@@ -142,7 +145,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   }finally{Object.assign(webCredits,saved);}
  });
  const buy=async(o:Awaited<ReturnType<typeof owner>>,sku:string,extra:Record<string,unknown>={})=>{
-  const result=await service.purchase(o.userId,{client_message_id:randomUUID(),chat_code:o.code,sku,provider:'test_video',...extra});
+  const result=await checkout(o.userId,{client_message_id:randomUUID(),chat_code:o.code,sku,provider:'test_video',...extra});
   assert.ok('purchase_id' in result);return result as {purchase_id:string};
  };
  const paid=async(id:string)=>{
@@ -150,13 +153,15 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   return service.notification('test_video',JSON.stringify({provider:'test_video',order_id:id,external_payment_id:'external-'+id,external_invoice_id:null,status:'paid',price_amount:p.quote.amount,price_currency:'RUB',pay_amount:p.quote.amount,paid_amount:p.quote.amount}),undefined);
  };
  await t.test('zero-chat subscription checkout, two-tab recovery aliases, renew and Full upgrade use one account entitlement',async()=>{
-  const userId=(await accounts.bootstrap({auth_user_id:randomUUID(),is_anonymous:false,display_name:'Account subscription fixture',locale:'en'})).user_id;
+  const identity={auth_user_id:randomUUID(),is_anonymous:false,display_name:'Account subscription fixture',locale:'en'};
+  const userId=(await accounts.bootstrap(identity)).user_id;
+  proofs.set(userId,{...identity,auth_methods:['email']});
   await accounts.updateMe(userId,{language:'en'});await accounts.confirmAge(userId);await accounts.acceptTerms(userId);
   const catalog=await service.catalog(userId);assertWebContract('Catalog',catalog);assert.equal(catalog.products.find(p=>p.sku==='test_base_video')!.requires_chat,false);
   assert.equal(catalog.products.some(p=>p.sku==='test_video_pass'),false);
-  await assert.rejects(service.purchase(userId,{client_message_id:randomUUID(),sku:'test_video_pass',provider:'test_video'}),{code:'chat_required'});
+  await assert.rejects(checkout(userId,{client_message_id:randomUUID(),sku:'test_video_pass',provider:'test_video'}),{code:'chat_required'});
   const left={client_message_id:randomUUID(),sku:'test_base_video',provider:'test_video'},right={...left,client_message_id:randomUUID()};
-  const purchases=await Promise.all([service.purchase(userId,left),service.purchase(userId,right)]);
+  const purchases=await Promise.all([checkout(userId,left),checkout(userId,right)]);
   assert.ok('purchase_id' in purchases[0]!&&'purchase_id' in purchases[1]!);
   assertWebContract('Purchase',purchases[0]);const id=purchases[0].purchase_id;assert.equal(purchases[1].purchase_id,id);
   const purchase=await repo.getById(id);assert.equal(purchase!.chat_id,null);assert.equal(purchase!.quote.chat_code,null);
@@ -164,28 +169,28 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   assert.equal(token!.chat_id,null);assert.equal(token!.payload_json.user_id,userId);
   await Promise.all([paid(id),paid(id)]);
   const first=await service.entitlements(userId);assertWebContract('Entitlements',first);assert.equal(first.subscription_active,true);
-  assert.equal((await service.purchase(userId,right) as {purchase_id:string}).purchase_id,id);
+  assert.equal((await checkout(userId,right) as {purchase_id:string}).purchase_id,id);
   assert.equal((await service.entitlements(userId)).subscription_until,first.subscription_until);
   // Emulate a request whose first lookup preceded the other tab's commit.
   const staleLookup=await repo.createOrGet(userId,right.client_message_id,purchase!.fingerprint,purchase!.quote,purchase!.provider);assert.equal(staleLookup.purchase.purchase_id,id);assert.equal(staleLookup.created,false);
-  await assert.rejects(service.purchase(userId,{...right,sku:'test_full_video'}),{code:'idempotency_conflict'});
-  const renew=await service.purchase(userId,{...left,client_message_id:randomUUID()});assert.ok('purchase_id' in renew);assert.notEqual(renew.purchase_id,id);await paid(renew.purchase_id);
+  await assert.rejects(checkout(userId,{...right,sku:'test_full_video'}),{code:'idempotency_conflict'});
+  const renew=await checkout(userId,{...left,client_message_id:randomUUID()});assert.ok('purchase_id' in renew);assert.notEqual(renew.purchase_id,id);await paid(renew.purchase_id);
   const renewed=await service.entitlements(userId);assert.ok(Date.parse(renewed.subscription_until!)-Date.parse(first.subscription_until!)>6.99*86400000);
-  const upgrade=await service.purchase(userId,{client_message_id:randomUUID(),sku:'test_full_video',provider:'test_video',subscription_change:'upgrade'});assert.ok('purchase_id' in upgrade);await paid(upgrade.purchase_id);
+  const upgrade=await checkout(userId,{client_message_id:randomUUID(),sku:'test_full_video',provider:'test_video',subscription_change:'upgrade'});assert.ok('purchase_id' in upgrade);await paid(upgrade.purchase_id);
   const full=await service.entitlements(userId);assert.equal(full.full_active,true);assert.ok(Date.parse(full.subscription_until!)-Date.now()>29.99*86400000);
   const [count]=await db`SELECT count(*) AS n FROM public.chat_state WHERE user_id=${userId}`;assert.equal(Number(count!.n),0);
  });
  await t.test('active Full serializes against Base checkout, preserves paid Base for review and allows a Full renewal',async()=>{
   const o=await owner();
   const baseInput={client_message_id:randomUUID(),sku:'test_base_video',provider:provider.id};
-  const base=await service.purchase(o.userId,baseInput);
+  const base=await checkout(o.userId,baseInput);
   assert.ok('purchase_id' in base);
   const pending=await repo.getById(base.purchase_id);
   assert.ok(pending);
   const {buildWebQuote,purchaseFingerprint}=await import('../src/modules/commerce/webPurchases.js');
   const dormantInput={...baseInput,client_message_id:randomUUID(),chat_code:o.code};
   const dormantQuote=await buildWebQuote(repo,(_user,chat)=>decisions.webProductPlans(chat),o.userId,dormantInput);
-  const dormant=await repo.createOrGet(o.userId,dormantInput.client_message_id,purchaseFingerprint(dormantInput,dormantQuote),dormantQuote,provider.id);
+  const dormant=await repo.createOrGet(o.userId,dormantInput.client_message_id,purchaseFingerprint(dormantInput,dormantQuote),dormantQuote,provider.id,proofs.get(o.userId));
   const full=await buy(o,'test_full_video');
   const fullRow=(await repo.getById(full.purchase_id))!;
   const payment=(p:typeof pending)=>({provider:p.provider,order_id:p.purchase_id,external_payment_id:'external-'+p.purchase_id,
@@ -197,7 +202,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    assert.equal((await tx`SELECT app_private.web_activate_account_subscription(${full.purchase_id}::uuid) AS granted`)[0]!.granted,1);
    const [backend]=await tx`SELECT pg_backend_pid() AS pid`;
    // The Base quote was created before the concurrent Full update became visible.
-   concurrent=assert.rejects(repo.createOrGet(o.userId,randomUUID(),pending.fingerprint,pending.quote,pending.provider),{code:'base_unavailable_during_full'});
+   concurrent=assert.rejects(repo.createOrGet(o.userId,randomUUID(),pending.fingerprint,pending.quote,pending.provider,proofs.get(o.userId)),{code:'base_unavailable_during_full'});
    let blocked=false;
    for(let attempt=0;attempt<100&&!blocked;attempt++){
     const [lock]=await db`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ${backend!.pid}::int=ANY(pg_blocking_pids(pid))) AS blocked`;
@@ -208,7 +213,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   });
   await concurrent;
   for(const chat of [undefined,o.code]){
-   await assert.rejects(service.purchase(o.userId,{...baseInput,chat_code:chat,client_message_id:randomUUID()}),{code:'base_unavailable_during_full'});
+   await assert.rejects(checkout(o.userId,{...baseInput,chat_code:chat,client_message_id:randomUUID()}),{code:'base_unavailable_during_full'});
   }
   assert.equal((await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`)[0]!.n,3);
   assert.equal(await repo.claimCreation(dormant.purchase.purchase_id),false);
@@ -267,7 +272,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    const request={client_message_id:randomUUID(),chat_code:o.code,sku:'test_fast_skip',...(credits?{
     settlement:'credits' as const,expected_price:{amount:'120',currency:'CRD'},expected_scene_session_id:o.scene
    }:gift?{}:{provider:provider.id})};
-   const receipts=await Promise.all([service.purchase(o.userId,request,o.identity),service.purchase(o.userId,request,o.identity)]);
+   const receipts=await Promise.all([checkout(o.userId,request,credits?o.identity:undefined),checkout(o.userId,request,credits?o.identity:undefined)]);
    const [receipt,replay]=receipts;
    if('purchase_id' in receipt!){
     assert.ok('purchase_id' in replay!);
@@ -318,7 +323,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
     const duplicateDeadline=Date.now()+15_000;
     while(await startCalls()<before+2 && Date.now()<duplicateDeadline)await new Promise(resolve=>setTimeout(resolve,150));
     assert.equal(await startCalls(),before+2,'native Ingress must execute both scene-start calls');
-    const replay=await service.purchase(o.userId,request,o.identity);
+    const replay=await checkout(o.userId,request,o.identity);
     if('purchase_id' in receipt!){
      assert.ok('purchase_id' in replay);assert.equal(replay.purchase_id,receipt.purchase_id);
      assert.equal((await service.status(o.userId,receipt.purchase_id)).status,'fulfilled');
@@ -358,7 +363,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const methods=async()=>(await localized.catalog(o.userId)).providers;
   assert.deepEqual(await methods(),['nowpayments']);
   const request={client_message_id:randomUUID(),sku:'test_base_video',provider:'sbp'};
-  const checkout=await localized.purchase(o.userId,request);
+  const checkout=await localized.purchase(o.userId,request,proofs.get(o.userId));
   assert.ok('purchase_id' in checkout);
   assert.equal(checkout.provider,'sbp');
   await accounts.updateMe(o.userId,{language:'ru'});
@@ -367,7 +372,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   assert.equal((await localized.receiptByClient(o.userId,request.client_message_id)).purchase_id,checkout.purchase_id);
   assert.equal((await localized.status(o.userId,checkout.purchase_id)).provider,'sbp');
   for(const incompatible of ['stars','disabled_method']){
-   await assert.rejects(localized.purchase(o.userId,{...request,client_message_id:randomUUID(),provider:incompatible}),{code:'payment_method_unavailable'});
+   await assert.rejects(localized.purchase(o.userId,{...request,client_message_id:randomUUID(),provider:incompatible},proofs.get(o.userId)),{code:'payment_method_unavailable'});
   }
   assert.equal((await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`)[0]!.n,1);
  });
@@ -380,7 +385,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   registerWebCommerceRoutes(app,{repository:accounts,commerce:service,authenticator:{async verify(header){
    const auth=header==='Bearer owner'?authFor(o.userId):header==='Bearer foreign'?authFor(foreign.userId):null;
    if(!auth)throw new WebError(401,'unauthorized');
-   return {auth_user_id:auth,is_anonymous:false,display_name:null,locale:'en'};
+   return {auth_user_id:auth,is_anonymous:false,display_name:null,locale:'en',auth_methods:['email']};
   }}});
   const url='/web/commerce/purchases',headers={authorization:'Bearer owner'};
   const read=(key:string,authorization='Bearer owner')=>app.inject({url:url+'?client_message_id='+encodeURIComponent(key),headers:{authorization}});
@@ -426,7 +431,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    assert.equal((await service.photoPanel(o.userId,o.code,next)).photo_url,null);
    if(index===3){
     await assert.rejects(service.unlock(o.userId,o.code,next,{client_message_id:randomUUID()}),{code:'payment_required'});
-    const purchase=await service.unlock(o.userId,o.code,next,{client_message_id:randomUUID(),provider:'test_video'});assert.ok('purchase_id' in purchase);await paid(purchase.purchase_id);
+    const purchase=await service.unlock(o.userId,o.code,next,{client_message_id:randomUUID(),provider:'test_video'},proofs.get(o.userId));assert.ok('purchase_id' in purchase);await paid(purchase.purchase_id);
    }else{
     if(index===4)await db`UPDATE public.users SET subscription_sku='test_base_video',subscription_until=now()+interval '1 day' WHERE user_id=${o.userId}`;
     const access=await service.unlock(o.userId,o.code,next,{client_message_id:randomUUID()});assert.equal('unlocked' in access&&access.unlocked,true);
@@ -506,11 +511,11 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1,"free_video_unlocks":1}' WHERE user_id=${o.userId}`;
   assert.equal((await service.catalog(o.userId,o.code)).products.find(p=>p.sku==='test_video_pass')?.free_available,true);
   const input={client_message_id:randomUUID(),sku:'test_video_pass',chat_code:o.code,provider:'test_video'};
-  const results=await Promise.all([service.purchase(o.userId,input),service.purchase(o.userId,input)]);
+  const results=await Promise.all([checkout(o.userId,input),checkout(o.userId,input)]);
   assert.deepEqual(results[0],{available:true,fulfilled:true,feature_key:'video_pass'});assert.deepEqual(results[1],results[0]);
-  assert.deepEqual(await service.purchase(o.userId,input),results[0]);
+  assert.deepEqual(await checkout(o.userId,input),results[0]);
   assert.equal((await service.catalog(o.userId,o.code)).products.some(p=>p.sku==='test_video_pass'),false);
-  await assert.rejects(service.purchase(o.userId,{...input,sku:'test_scene_unlock'}),{code:'idempotency_conflict'});
+  await assert.rejects(checkout(o.userId,{...input,sku:'test_scene_unlock'}),{code:'idempotency_conflict'});
   const [rights]=await db`SELECT * FROM app_private.scene_entitlements(${o.chatId},${o.scene})`;
   assert.equal(rights!.video_pass_active,true);assert.equal(rights!.scene_access_active,true);
   const [row]=await db`SELECT entitlements_jsonb FROM public.users WHERE user_id=${o.userId}`;
@@ -522,13 +527,13 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const o=await owner(),m=await media(o);
   await db`UPDATE public.users SET entitlements_jsonb='{"free_video_passes":1,"free_video_unlocks":1}' WHERE user_id=${o.userId}`;
   const input={client_message_id:randomUUID(),chat_code:o.code,sku:'test_video_unlock',media_id:m.id,video_id:m.vid,provider:'test_video'};
-  const [one,two]=await Promise.all([service.purchase(o.userId,input),service.purchase(o.userId,input)]);
+  const [one,two]=await Promise.all([checkout(o.userId,input),checkout(o.userId,input)]);
   assert.ok('video_delivery_id' in one&&one.video_delivery_id);assert.equal('purchase_id' in one,false);assert.deepEqual(two,one);
-  assert.deepEqual(await service.purchase(o.userId,input),one);
+  assert.deepEqual(await checkout(o.userId,input),one);
   const [row]=await db`SELECT entitlements_jsonb FROM public.users WHERE user_id=${o.userId}`;
   assert.deepEqual(row!.entitlements_jsonb,{free_video_passes:1,free_video_unlocks:0});
   const [count]=await db`SELECT count(*)::int AS n FROM app_private.web_purchases WHERE user_id=${o.userId}`;assert.equal(count!.n,0);
-  await assert.rejects(service.purchase(o.userId,{...input,video_id:randomUUID()}),{code:'idempotency_conflict'});
+  await assert.rejects(checkout(o.userId,{...input,video_id:randomUUID()}),{code:'idempotency_conflict'});
   const [receipt]=await db`SELECT t.action_kind,t.status,t.payload_json FROM public.interaction_tokens t JOIN app_private.video_deliveries d ON d.payment_token=t.token WHERE d.user_id=${o.userId}`;
   assert.equal(receipt!.action_kind,'free_video_unlock');assert.equal(receipt!.status,'fulfilled');assert.equal(receipt!.payload_json.video_id,m.vid);
  });
@@ -598,13 +603,13 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    const proof={auth_user_id:auth!.external_id as string,is_anonymous:false,auth_methods:['email' as const],display_name:null,locale:'en'};
    await accounts.bootstrap(proof);
    const m=await media(o,false);
-   const purchase=(sku:string,price:number,extra:Record<string,unknown>={})=>service.purchase(o.userId,{sku,chat_code:o.code,settlement:'credits',expected_price:{amount:String(price),currency:'CRD'},expected_scene_session_id:o.scene,client_message_id:randomUUID(),...extra},proof);
+   const purchase=(sku:string,price:number,extra:Record<string,unknown>={})=>checkout(o.userId,{sku,chat_code:o.code,settlement:'credits',expected_price:{amount:String(price),currency:'CRD'},expected_scene_session_id:o.scene,client_message_id:randomUUID(),...extra},proof);
    const balance=()=>repo.creditState(o.userId,proof);
    const count=async()=>Number((await db.unsafe("SELECT count(*)::int AS n FROM app_private.credit_ledger WHERE user_id=$1 AND reason='spend'",[o.userId]))[0]!.n);
    await assert.rejects(service.unlock(o.userId,o.code,m.id,{client_message_id:randomUUID()}),{code:'payment_required'});
    await assert.rejects(purchase('test_photo_video',99,{media_id:m.id}),{code:'price_changed'});
    await assert.rejects(purchase('test_photo_video',40,{media_id:m.id,expected_scene_session_id:'replaced'}),{code:'stale_scene'});
-   await assert.rejects(service.purchase(o.userId,{chat_code:o.code,media_id:m.id,sku:'test_photo_video',provider:provider.id,settlement:'external',client_message_id:randomUUID()},proof),{code:'credits_required'});
+   await assert.rejects(checkout(o.userId,{chat_code:o.code,media_id:m.id,sku:'test_photo_video',provider:provider.id,settlement:'external',client_message_id:randomUUID()},proof),{code:'credits_required'});
    assert.equal((await balance()).balance,5000);
    const catalog=(await service.catalog(o.userId,o.code)).products;
    for(const [sku,amount] of [['test_photo_video',40],['test_scene_unlock',200],['test_video_unlock',160]] as const){
@@ -662,22 +667,22 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   try{
    const o=await owner(),m=await media(o);
    const legacy={sku:'test_video_unlock',media_id:m.id,video_id:m.vid,chat_code:o.code,client_message_id:randomUUID(),provider:provider.id};
-   const first=await service.purchase(o.userId,legacy);assert.ok('purchase_id' in first);
+   const first=await checkout(o.userId,legacy);assert.ok('purchase_id' in first);
    const row=await repo.getById(first.purchase_id);assert.ok(row);
    Object.assign(config.webCredits,{enabled:true,registrationReward:3000});
    const [auth]=await db.unsafe("SELECT external_id FROM public.user_identities WHERE user_id=$1 AND provider='supabase'",[o.userId]);
    const identity={auth_user_id:auth!.external_id as string,is_anonymous:false,auth_methods:['google' as const],display_name:null,locale:'en'};
    await accounts.bootstrap(identity);
    const client={...legacy,client_message_id:randomUUID(),provider:undefined,settlement:'credits' as const,expected_scene_session_id:o.scene,expected_price:{amount:'160',currency:'CRD'}};
-   const retry=await service.purchase(o.userId,legacy,identity);assert.ok('purchase_id' in retry);assert.equal(retry.purchase_id,first.purchase_id);
-   await assert.rejects(service.purchase(o.userId,client,identity),{code:'purchase_pending'});
+   const retry=await checkout(o.userId,legacy,identity);assert.ok('purchase_id' in retry);assert.equal(retry.purchase_id,first.purchase_id);
+   await assert.rejects(checkout(o.userId,client,identity),{code:'purchase_pending'});
    await service.notification(provider.id,JSON.stringify({provider:provider.id,order_id:row.purchase_id,external_payment_id:row.external_payment_id,external_invoice_id:null,
     status:'expired',price_currency:'RUB',price_amount:'100',pay_amount:'100',paid_amount:'0',raw_status:'expired'}),undefined);
-   const video=await service.purchase(o.userId,client,identity);assert.ok('purchase_id' in video);assert.ok(video.video_delivery_id);
+   const video=await checkout(o.userId,client,identity);assert.ok('purchase_id' in video);assert.ok(video.video_delivery_id);
    await paid(first.purchase_id);
    const late=await service.status(o.userId,first.purchase_id);assert.equal(late.review_required,true);
    const [count]=await db.unsafe('SELECT count(*)::int AS n FROM app_private.video_deliveries WHERE user_id=$1',[o.userId]);assert.equal(count!.n,1);
-   const base=await service.purchase(o.userId,{sku:'test_base_video',settlement:'credits',expected_price:{amount:'750',currency:'CRD'},client_message_id:randomUUID()},identity);
+   const base=await checkout(o.userId,{sku:'test_base_video',settlement:'credits',expected_price:{amount:'750',currency:'CRD'},client_message_id:randomUUID()},identity);
    assert.ok('purchase_id' in base);assert.equal(base.status,'fulfilled');
    const catalog=await service.catalog(o.userId);
    const full=catalog.products.find(product=>product.sku==='test_full_video');
@@ -686,7 +691,7 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
    assert.ok('credit_upgrade' in full);
    assert.equal(full.credit_upgrade?.price.amount,'759');
    const upgrade={sku:'test_full_video',settlement:'credits' as const,expected_price:{amount:String(full.credit_price),currency:'CRD'},client_message_id:randomUUID(),subscription_change:'upgrade' as const};
-   const receipt=await service.purchase(o.userId,upgrade,identity);assert.ok('purchase_id' in receipt);assert.equal(receipt.status,'fulfilled');
+   const receipt=await checkout(o.userId,upgrade,identity);assert.ok('purchase_id' in receipt);assert.equal(receipt.status,'fulfilled');
    const rights=await service.entitlements(o.userId,identity);assert.equal(rights.full_active,true);
    assert.equal((await repo.creditState(o.userId,identity)).balance,3000-160-750-full.credit_price);
   }finally{Object.assign(config.webCredits,saved);}
@@ -829,10 +834,10 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const commerce=new WebCommerceService(repo,new PaymentProviderRegistry([provider]),decisions,accounts,localization);
   const catalog=await commerce.catalog(o.userId,o.code);assert.deepEqual(catalog.providers,['nowpayments']);
   const input={client_message_id:randomUUID(),chat_code:o.code,sku:'test_video_unlock',media_id:m.id,provider:'nowpayments'};
-  const first=await commerce.purchase(o.userId,input);assert.ok('purchase_id' in first);const id=first.purchase_id;
+  const first=await commerce.purchase(o.userId,input,proofs.get(o.userId));assert.ok('purchase_id' in first);const id=first.purchase_id;
   assert.equal((await commerce.status(o.userId,id)).status,'pending');assert.equal((await commerce.purchase(o.userId,input) as {purchase_id:string}).purchase_id,id);assert.equal(creations,1);
   const explicit={...input,client_message_id:randomUUID(),video_id:m.vid};
-  const same=await commerce.purchase(o.userId,explicit);assert.ok('purchase_id' in same);assert.equal(same.purchase_id,id);assert.equal(creations,1);
+  const same=await commerce.purchase(o.userId,explicit,proofs.get(o.userId));assert.ok('purchase_id' in same);assert.equal(same.purchase_id,id);assert.equal(creations,1);
   await assert.rejects(commerce.purchase(o.userId,{...explicit,video_id:randomUUID()}),{code:'idempotency_conflict'});
   const quote=(await repo.getById(id))!.quote;
   const notification={order_id:id,invoice_id:invoiceId,payment_id:paymentId,payment_status:'finished',price_amount:quote.amount,price_currency:'rub',pay_amount:'0.001',actually_paid:'0.001',pay_currency:'btc'};

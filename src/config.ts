@@ -46,9 +46,10 @@ const mediaPromotionItemSchema = z.object({
   sku: z.string().trim().min(1),
   promo_amount_xtr: positiveIntegerSchema.optional(),
   promo_amount_crd: creditAmountSchema.optional(),
+  scene_unlock_upgrade: z.object({promo_amount_crd:creditAmountSchema}).strict().optional(),
   promo_amount_rub: positiveIntegerSchema.nullable().optional(),
 }).strict().refine(
-  item => item.promo_amount_xtr != null || item.promo_amount_rub != null || item.promo_amount_crd != null,
+  item => item.promo_amount_xtr != null || item.promo_amount_rub != null || item.promo_amount_crd != null || item.scene_unlock_upgrade != null,
   'A promotion item requires at least one price',
 );
 
@@ -93,18 +94,20 @@ const mediaPromotionsSchema = z.array(mediaPromotionSchema).superRefine((value, 
     const left = value[leftIndex]!;
     const leftStart = Date.parse(left.starts_at);
     const leftEnd = Date.parse(left.ends_at);
-    const leftSkus = new Set(left.items.map((item) => item.sku.toLowerCase()));
+    const leftItems = new Map(left.items.map(item=>[item.sku.toLowerCase(),item]));
+    const standard = (item:MediaPromotion['items'][number]) =>
+      item.promo_amount_xtr != null || item.promo_amount_rub != null || item.promo_amount_crd != null;
 
     for (let rightIndex = leftIndex + 1; rightIndex < value.length; rightIndex += 1) {
       const right = value[rightIndex]!;
       const rightStart = Date.parse(right.starts_at);
       const rightEnd = Date.parse(right.ends_at);
-      const overlaps = leftStart <= rightEnd && rightStart <= leftEnd;
-      if (!overlaps) {
-        continue;
-      }
-
-      const duplicateSku = right.items.find((item) => leftSkus.has(item.sku.toLowerCase()))?.sku;
+      if (leftStart > rightEnd || rightStart > leftEnd) continue;
+      const duplicateSku = right.items.find(item=>{
+        const previous=leftItems.get(item.sku.toLowerCase());
+        return previous && ((standard(previous) && standard(item)) ||
+          (previous.scene_unlock_upgrade && item.scene_unlock_upgrade));
+      })?.sku;
       if (duplicateSku) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -142,7 +145,12 @@ const creditPackagesSchema = z.object({
   registration_reward: creditAmountSchema,
   custom_min: creditAmountSchema,
   max_base: creditAmountSchema.default(maxCommerceAmount),
-  custom_unit_minor: z.object({USD: creditAmountSchema, RUB: creditAmountSchema}).strict(),
+  custom_unit_minor: z.object({USD: creditAmountSchema, RUB: creditAmountSchema, USDT:creditAmountSchema.default(1)}).strict(),
+  minimum_payment_minor: z.object({
+    paymentwings:creditAmountSchema.default(499),
+    sbp:positiveIntegerSchema.max(maxCommerceAmount*100).multipleOf(100).default(9900),
+    nowpayments:creditAmountSchema.default(199),
+  }).strict().default({}),
   packages: z.array(z.object({
     credits: creditAmountSchema,
     bonus: z.number().int().min(0).max(maxCommerceAmount),
@@ -392,6 +400,12 @@ for (const campaign of mediaPromotions.campaigns) {
   for (const item of campaign.items) {
     const plan = mediaPlansBySku.get(item.sku.toLowerCase());
     if (!plan) throw new Error('MEDIA_PROMOTIONS_JSON requires an existing product SKU');
+    if(item.scene_unlock_upgrade){
+      const pass=mediaPlans.actions.find(action=>action.feature_key==='video_pass' && action.sku.toLowerCase()===item.sku.toLowerCase());
+      const regular=pass?.scene_unlock_upgrade?.amount_crd;
+      if(regular==null || item.scene_unlock_upgrade.promo_amount_crd>=regular)
+        throw new Error('MEDIA_PROMOTIONS_JSON requires a VideoPass upgrade CRD promo price below its regular price');
+    }
     if (item.promo_amount_crd != null && (plan.amount_crd == null || item.promo_amount_crd >= plan.amount_crd)) {
       throw new Error('MEDIA_PROMOTIONS_JSON requires a CRD promo price below the regular CRD price');
     }
@@ -485,7 +499,7 @@ export const config = {
   webCredits: {
     enabled: parsedEnv.WEB_CREDITS_ENABLED, registrationReward: creditPackages.registration_reward,
     topupMin: creditPackages.custom_min, topupMax: creditPackages.max_base,
-    customUnitMinor: creditPackages.custom_unit_minor, packages: creditPackages.packages,
+    customUnitMinor: creditPackages.custom_unit_minor, minimumPaymentMinor:creditPackages.minimum_payment_minor, packages: creditPackages.packages,
     topupProviders: parsedEnv.WEB_CREDIT_TOPUP_PROVIDERS as readonly string[],
     paymentWingsMode: parsedEnv.PAYMENTWINGS_MODE,
     paymentWingsFeePolicy: { buyer_pays_fees: parsedEnv.PAYMENTWINGS_BUYER_PAYS_FEES,

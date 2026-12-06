@@ -55,6 +55,7 @@ export function resolvePromotionForSku(
   sku: string,
   promotions: MediaPromotion[] = config.MEDIA_PROMOTIONS_JSON,
   nowMs: number = Date.now(),
+  upgrade = false,
 ) {
   const normalizedSku = normalizeString(sku)?.toLowerCase();
   if (!normalizedSku) return null;
@@ -63,7 +64,10 @@ export function resolvePromotionForSku(
   for (const promotion of promotions) {
     if (!isPromotionActive(promotion, nowMs)) continue;
     const item = resolvePromotionAmountForSku(promotion, normalizedSku);
-    if (item) matchedPromotion = {...item,promo_key:promotion.promo_key};
+    if (item && (upgrade ? item.scene_unlock_upgrade != null :
+      item.promo_amount_xtr != null || item.promo_amount_rub != null || item.promo_amount_crd != null)) {
+      matchedPromotion = {...item,promo_key:promotion.promo_key};
+    }
   }
   return matchedPromotion;
 }
@@ -203,9 +207,11 @@ export function resolveVideoPassPlan(paidSceneUnlockToken: string | null) {
   const discounted = (amount: number) => Math.max(1, Math.round(amount * (100 - prices.discount_percent) / 100));
   const amountXtr = discounted(prices.amount_xtr);
   const amountRub = prices.amount_rub === null ? null : discounted(prices.amount_rub);
+  const promo = resolvePromotionForSku(plan.sku,undefined,undefined,true);
+  const promoCrd = prices.amount_crd == null ? undefined : promo?.scene_unlock_upgrade?.promo_amount_crd;
   return {...plan, purchase_variant: 'scene_unlock_upgrade' as const, paid_scene_unlock_token: paidSceneUnlockToken,
     amount_xtr: amountXtr, final_amount_xtr: amountXtr, original_amount_xtr: prices.amount_xtr,
     amount_rub: amountRub, final_amount_rub: amountRub, original_amount_rub: prices.amount_rub,
-    amount_crd: prices.amount_crd, final_amount_crd: prices.amount_crd ?? null, original_amount_crd: prices.amount_crd ?? null,
-    discount_percent: prices.discount_percent, promo_key: null, promo_key_rub: null, promo_key_crd: null, promo_active: false};
+    amount_crd: promoCrd??prices.amount_crd, final_amount_crd: promoCrd??prices.amount_crd??null, original_amount_crd: prices.amount_crd??null,
+    discount_percent: prices.discount_percent, promo_key: null, promo_key_rub: null, promo_key_crd: promoCrd!=null?promo!.promo_key:null, promo_active: false};
 }

@@ -2301,8 +2301,12 @@
                         "pattern": "^(0|[1-9]\\d{0,12})(\\.\\d{1,2})?$"
                       },
                       "currency": {
-                        "type": "string",
-                        "pattern": "^(CRD|RUB|USD)$"
+                        "enum": [
+                          "CRD",
+                          "RUB",
+                          "USD",
+                          "USDT"
+                        ]
                       }
                     },
                     "description": "Confirmed displayed price. Required for settlements when credit commerce is active."
@@ -2327,6 +2331,35 @@
                     "minimum": 0,
                     "maximum": 9007199254740991,
                     "description": "Required for credit_topup, including zero. The server checks the displayed bonus before creating the checkout."
+                  },
+                  "topup_mode": {
+                    "enum": [
+                      "package",
+                      "custom"
+                    ],
+                    "description": "Explicit top-up mode. Omission preserves historical base-credit semantics."
+                  },
+                  "topup_payment": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "amount",
+                      "currency"
+                    ],
+                    "properties": {
+                      "amount": {
+                        "type": "string",
+                        "pattern": "^(0|[1-9]\\d{0,12})(\\.\\d{1,2})?$"
+                      },
+                      "currency": {
+                        "enum": [
+                          "RUB",
+                          "USD",
+                          "USDT"
+                        ]
+                      }
+                    },
+                    "description": "User-confirmed monetary amount for a custom top-up."
                   }
                 },
                 "required": [
@@ -6229,7 +6262,8 @@
             "pattern": "^\\d+(?:\\.\\d+)?$"
           },
           "currency": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^(?:[A-Z]{3}|USDT)$"
           }
         },
         "required": [
@@ -6521,7 +6555,8 @@
                       "type": "string",
                       "enum": [
                         "USD",
-                        "RUB"
+                        "RUB",
+                        "USDT"
                       ]
                     },
                     "unit_minor": {
@@ -6571,6 +6606,23 @@
                         ],
                         "additionalProperties": false
                       }
+                    },
+                    "checkout_modes": {
+                      "type": "array",
+                      "uniqueItems": true,
+                      "items": {
+                        "enum": [
+                          "package",
+                          "custom"
+                        ]
+                      },
+                      "description": "Enabled modes for new checkout. An empty list represents a legacy-only provider."
+                    },
+                    "min_payment": {
+                      "$ref": "#/components/schemas/Money"
+                    },
+                    "max_payment": {
+                      "$ref": "#/components/schemas/Money"
                     }
                   },
                   "required": [
@@ -6578,7 +6630,10 @@
                     "unit_minor",
                     "minor_digits",
                     "custom_rounding",
-                    "packages"
+                    "packages",
+                    "checkout_modes",
+                    "min_payment",
+                    "max_payment"
                   ],
                   "additionalProperties": false
                 }

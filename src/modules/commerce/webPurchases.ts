@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {config} from '../../config.js';
 import {WebError,type WebIdentity} from '../../web/types.js';
 import {verifiedMethods} from '../accounts/verifiedIdentity.js';
-import {creditTopupSku,topupQuote,topupProviders,type Money} from '../products/creditPricing.js';
+import {creditTopupSku,topupQuote,topupProviders,type Money,type TopupMode} from '../products/creditPricing.js';
 import {compareDecimals,normalizeDecimal} from '../../payments/providers.js';
 import type {WebCommerceRepository} from './webPurchaseRepository.js';
 import type {WebProductPlan,WebPurchase,WebCommerceQuote} from '../../web/commerceTypes.js';
@@ -16,7 +16,7 @@ export function requiresPurchaseReview(reason:string|null):boolean {
  return reason!=null && purchaseReviewReasons.includes(reason);
 }
 
-export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew';settlement?:'credits'|'external';topup_credits?:number;expected_price?:Money;expected_bonus_credits?:number;expected_scene_session_id?:string;expected_variant?:string};
+export type PurchaseInput = {client_message_id:string;chat_code?:string;sku:string;provider?:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew';settlement?:'credits'|'external';topup_credits?:number;topup_mode?:TopupMode;topup_payment?:Money;expected_price?:Money;expected_bonus_credits?:number;expected_scene_session_id?:string;expected_variant?:string};
 
 export async function buildWebQuote(repository:WebCommerceRepository,plans:(userId:string,chatId:number|null)=>Promise<WebProductPlan[]>,userId:string,input:{chat_code?:string;sku:string;media_id?:string;video_id?:string;subscription_change?:'upgrade'|'renew';settlement?:'credits'|'external'}):Promise<WebCommerceQuote>{
   const context=input.chat_code?await repository.getContext(userId,input.chat_code):{chat_id:null,chat_code:null,character_i:null,scene_session_id:null,turn_no:0,scene_turn_no:null,scene_mode:null};
@@ -89,6 +89,8 @@ export function purchaseFingerprint(input:PurchaseInput,quote?:WebCommerceQuote)
     expected_price:input.expected_price?{currency:input.expected_price.currency,amount:normalizeDecimal(input.expected_price.amount)}:null,
     expected_bonus_credits:input.expected_bonus_credits??null,expected_variant:input.expected_variant??null,
     expected_scene_session_id:input.expected_scene_session_id??null}:{}),
+  ...(input.topup_mode?{topup_mode:input.topup_mode}:{}),
+  ...(input.topup_payment?{topup_payment:{amount:normalizeDecimal(input.topup_payment.amount),currency:input.topup_payment.currency}}:{}),
   ...(input.subscription_change==='upgrade'?{subscription_change:'upgrade'}:{})})).digest('hex');}
 
 export function providerInput(p:WebPurchase):ProviderCreateInput{return {order_id:p.purchase_id,attempt_id:p.payment_token,amount:p.quote.amount,currency:p.quote.currency,description:p.quote.description,...(p.quote.kind==='credit_topup'?{purpose:'credit_topup' as const,environment:p.quote.environment,
@@ -159,8 +161,8 @@ export async function purchase(repository:WebCommerceRepository,providers:Paymen
      throw new WebError(409,'credit_feature_disabled');
    if(topup && (input.chat_code || input.media_id || input.video_id || input.subscription_change || input.settlement!=='external'))
      throw new WebError(400,'invalid_topup');
-   if(!topup && (input.topup_credits!==undefined || input.expected_bonus_credits!==undefined))throw new WebError(400,'invalid_topup');
-   const quote=topup?topupQuote(input.topup_credits,input.provider,topupProviders(providers)):await buildWebQuote(repository,plans,userId,input);
+   if(!topup && (input.topup_credits!==undefined || input.expected_bonus_credits!==undefined || input.topup_mode || input.topup_payment))throw new WebError(400,'invalid_topup');
+   const quote=topup?topupQuote(input.topup_credits,input.provider,topupProviders(providers),input.topup_mode,input.topup_payment):await buildWebQuote(repository,plans,userId,input);
    const fingerprint=purchaseFingerprint(input,quote);
    if(config.webCredits.enabled && (input.settlement || input.expected_scene_session_id || input.expected_variant)){
     if(input.settlement==='credits' && quote.video_id && input.video_id!==quote.video_id)throw new WebError(409,'stale_video_offer');
@@ -171,12 +173,10 @@ export async function purchase(repository:WebCommerceRepository,providers:Paymen
    }
    if(quote.kind==='photo'&&quote.media_id){const free=await repository.unlockFree(userId,input.chat_code!,quote.media_id,quote);if(free.unlocked)return free;}
    if(quote.kind==='feature'){const free=await repository.redeemFreeFeature(userId,quote,input.client_message_id,identity);if(free.available)return free;}
+   if (!identityProof || !verifiedMethods(identityProof).length) throw new WebError(403,'registration_required');
    if(config.webCredits.enabled){
     const internal=input.settlement==='credits';
     if (!input.settlement)throw new WebError(400,'settlement_required');
-    if (topup || internal) {
-      if (!identityProof || !verifiedMethods(identityProof).length) throw new WebError(403,'registration_required');
-    }
     if(internal && quote.amount==='0')throw new WebError(409,'web_price_unavailable');
     if(!topup && input.provider==='paymentwings')throw new WebError(400,'payment_method_unavailable');
     if(!input.expected_price || input.expected_price.currency!==quote.currency || compareDecimals(input.expected_price.amount,quote.amount)!==0 ||
