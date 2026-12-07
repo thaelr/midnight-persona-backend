@@ -7610,6 +7610,10 @@
             "type": "string",
             "format": "uuid"
           },
+          "sku": {
+            "type": "string",
+            "description": "SKU of the panel. May be absent from previously saved idempotent responses."
+          },
           "photo_url": {
             "type": [
               "string",

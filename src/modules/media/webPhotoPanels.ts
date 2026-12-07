@@ -10,7 +10,7 @@ import type {WebProductPlan} from '../../web/commerceTypes.js';
 import {WebError} from '../../web/types.js';
 
 export type WebPhotoPanelAction='photo_prev'|'photo_next'|'photo_regen';
-export type WebPhotoPanel={position:number|null;count:number;media_id:string;photo_url:string|null;unlocked:boolean;scene_session_id:string;actions:{previous:boolean;next:boolean;more:boolean};offer?:{media_id:string;sku:string;conditions:{price:{amount:string;currency:string}|null;price_required:number}}};
+export type WebPhotoPanel={position:number|null;count:number;media_id:string;sku?:string;photo_url:string|null;unlocked:boolean;scene_session_id:string;actions:{previous:boolean;next:boolean;more:boolean};offer?:{media_id:string;sku:string;conditions:{price:{amount:string;currency:string}|null;price_required:number}}};
 type DB=Pick<typeof sql,'unsafe'>;
 const rows=async(db:DB,query:string,args:any[]=[]):Promise<Record<string,any>[]>=>db.unsafe(query,args);
 
@@ -31,7 +31,7 @@ export class WebPhotoPanels {
   const next=Number(context.panel_unlocked_count??items.length)<5?normalizeNextUnseen(context.next_unseen_json):null;
   const active=chat.active_scene_session_id===panel.scene_session_id;
   const selected=items.find(item=>item.uuid===input.current_uuid);
-  const result:WebPhotoPanel={position:selected?items.findIndex(item=>item.uuid===selected.uuid)+1:null,count:items.length,media_id:input.current_uuid,photo_url:selected?.photo_url??null,unlocked:Boolean(selected),scene_session_id:panel.scene_session_id,actions:{previous:items.length>1,next:items.length>1,more:Boolean(active&&next)}};
+  const result:WebPhotoPanel={position:selected?items.findIndex(item=>item.uuid===selected.uuid)+1:null,count:items.length,media_id:input.current_uuid,sku:panel.sku,photo_url:selected?.photo_url??null,unlocked:Boolean(selected),scene_session_id:panel.scene_session_id,actions:{previous:items.length>1,next:items.length>1,more:Boolean(active&&next)}};
   return {chat,panel,plan,events,input,context,items,next,active,result};
  }
  async get(userId:string,code:string,anchor:string,current:string|undefined,plans:WebProductPlan[]){return (await this.context(this.query,userId,code,anchor,current,plans)).result;}
