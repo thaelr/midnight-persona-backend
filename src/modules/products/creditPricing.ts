@@ -40,7 +40,7 @@ export function topupCatalog(providers:string[], visible:readonly string[]=provi
   for (const name of providers) {
     if (!cfg.topupProviders.includes(name)) continue;
     if (name !== 'sbp' && name !== 'paymentwings' && name !== 'nowpayments') continue;
-    const currency = name==='sbp'?'RUB':name==='nowpayments'?'USDT':'USD';
+    const currency = (name==='sbp'?'RUB':'USD') as TopupCurrency;
     const unit = cfg.customUnitMinor[currency];
     const maxMinor = BigInt(maxCommerceAmount) * (currency==='RUB'?100n:1n);
     const cap = Number(maxMinor / BigInt(unit));
