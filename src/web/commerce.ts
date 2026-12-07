@@ -41,7 +41,7 @@ export class WebCommerceService {
   const profile=await this.accounts.getMe(userId);
   const configured=await this.localization.getPaymentMethods(profile.language,'web');
   const available=new Set(this.providers.list('web'));
-  return configured.filter(provider=>available.has(provider));
+  return [...new Set([...configured,'nowpayments'])].filter(provider=>available.has(provider));
  }
  private async plans(userId:string,chatId:number|null){
   const plans=await this.decisions.webProductPlans(chatId);

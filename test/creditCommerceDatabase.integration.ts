@@ -217,20 +217,22 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   assert.equal(rejected.status,403);
   assert.equal(rejected.data.error,'registration_required');
  });
- await t.test('topup catalog follows the exact Web locale while explicit supported requests and outstanding receipts survive a language change',async()=>{
+ await t.test('topup keeps configured Web methods and shows NOWPayments in every locale',async()=>{
   const user=await setup();
   const expectMethods=async(methods:string[])=>{
    const {data}=await http('/web/commerce/catalog',user.key);
    assert.deepEqual(Object.keys(data.credit_topup.quotes),methods);
    assert.deepEqual(data.products.find((item:{sku:string})=>item.sku==='credit_topup').providers,methods);
-   assert.deepEqual(data.providers,methods);
+   assert.deepEqual([...data.providers].sort(),[...methods].sort());
   };
   await expectMethods(['nowpayments']);
   const intent=topup(100);
   const {data:checkout}=await request(user.key,intent);
   assert.equal(checkout.status,'pending');
   await accounts.updateMe(user.user,{language:'ru'});
-  await expectMethods(['paymentwings']);
+  await expectMethods(['paymentwings','nowpayments']);
+  await accounts.updateMe(user.user,{language:'ar'});
+  await expectMethods(['nowpayments']);
   assert.equal((await request(user.key,intent)).data.purchase_id,checkout.purchase_id);
   assert.equal((await http('/web/commerce/purchases/'+checkout.purchase_id,user.key)).data.provider,'nowpayments');
   const explicit=await request(user.key,topup(100));
