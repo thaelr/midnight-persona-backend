@@ -7,7 +7,7 @@ export async function recordContentView(query: typeof sql, userId: string, chatC
     const [chat] = await tx<{ chat_id: string; character_i: number }[]>`
       SELECT c.chat_id, c.character_i FROM public.chat_state c
       WHERE c.user_id=${userId} AND c.chat_code=${chatCode} AND c.character_i IS NOT NULL
-        AND (c.is_active OR EXISTS (SELECT 1 FROM app_private.account_merge_archived_chats a WHERE a.chat_id=c.chat_id))
+        AND c.is_active
       FOR SHARE OF c`;
     if (!chat) throw new WebError(404,'chat_not_found');
 

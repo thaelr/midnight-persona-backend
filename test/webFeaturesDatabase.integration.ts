@@ -150,7 +150,7 @@ test('Web feature repositories use the actual isolated SQL contracts',async t=>{
   assert.equal((await accounts.getMe(web.id)).pending_account_merge?.selected_chat_id,chat.chat_code);
   assert.equal((await accounts.listChatSummaries(web.id)).at(0)?.chat_code,chat.chat_code);
  });
- await t.test('two nonempty accounts keep the latest Telegram scene and allow reading the older Web scene',async()=>{
+ await t.test('two nonempty accounts keep the latest Telegram scene as the only accessible dialog for the character',async()=>{
   const web=await owner(),telegramId=String(Math.floor(Math.random()*1_000_000_000)+7_000_000_000),legacyScene='legacy-'+randomUUID(),webScene='web-'+randomUUID();
   const {chat:webChat}=await accounts.createChat(web.id,1,'roleplay',randomUUID());
   const [webState]=await db`SELECT chat_id FROM public.chat_state WHERE chat_code=${webChat.chat_code}`;
@@ -168,11 +168,15 @@ test('Web feature repositories use the actual isolated SQL contracts',async t=>{
   assert.deepEqual(await features.completeTelegramLink(web.id,web.authId,hash,telegramId,proof),{linked:true,user_id:web.id});
   const [closed]=await db`SELECT user_id,is_active,active_scene_session_id,telegram_account_user_id FROM public.chat_state WHERE chat_id=${telegramId}`;
   assert.equal(closed!.user_id,web.id);assert.equal(closed!.is_active,true);assert.equal(closed!.active_scene_session_id,legacyScene);
-  assert.equal((await accounts.getChat(web.id,webChat.chat_code)).archived_by_merge,true);
-  await assert.rejects(accounts.enqueue(web.id,webChat.chat_code,'message',randomUUID(),'archived'),{code:'chat_archived'});
-  assert.equal((await accounts.listChatSummaries(web.id)).filter(c=>c.archived_by_merge).length,1);
-  assert.equal((await accounts.getChat(web.id,webChat.chat_code)).scene_session_id,webScene);
-  assert.ok(!(await accounts.history(web.id,webChat.chat_code)).messages.some(message=>message.text==='Legacy neutral history'));
+  const [loser]=await db`SELECT user_id,is_active,active_scene_session_id FROM public.chat_state WHERE chat_id=${webId}`;
+  assert.deepEqual([loser!.user_id,loser!.is_active,loser!.active_scene_session_id],[web.id,false,webScene]);
+  const summaries=await accounts.listChatSummaries(web.id);
+  assert.ok(!summaries.some(c=>c.chat_code===webChat.chat_code));
+  assert.equal(summaries.filter(c=>c.character_i===1).length,1);
+  await assert.rejects(accounts.getChat(web.id,webChat.chat_code),{code:'chat_not_found'});
+  await assert.rejects(accounts.history(web.id,webChat.chat_code),{code:'chat_not_found'});
+  await assert.rejects(accounts.enqueue(web.id,webChat.chat_code,'message',randomUUID(),'hidden'),{code:'chat_not_found'});
+  await assert.rejects(features.markRead(web.id,webChat.chat_code,'hidden'),{code:'chat_not_found'});
   assert.equal((await accounts.getMe(web.id)).subscription_sku,'test_base');assert.equal((await accounts.getMe(legacy!.user_id)).subscription_until,null);
   const {ChatAccessRepository}=await import('../src/application/chatAccessRepository.js');const telegram=new ChatAccessRepository(db);
   const menu=await telegram.ensureAndLoadAccessContext(Number(telegramId),'telegram',Number(telegramId),'UTC');

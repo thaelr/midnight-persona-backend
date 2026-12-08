@@ -16,8 +16,8 @@ type DB = Pick<typeof sql, 'unsafe'>;
 type Param = string | number | boolean | null;
 type Row = Record<string, any>;
 async function rows(db: DB, text: string, values: Param[] = []): Promise<Row[]> { return db.unsafe(text, values); }
-const chatSelect = `SELECT c.chat_id, c.chat_code, c.character_i, c.source, s.scene_mode, c.active_scene_session_id AS scene_session_id, c.current_turn_no AS turn_no,c.scene_turn_no,c.updated_at::text, a.chat_id IS NOT NULL AS archived_by_merge FROM public.chat_state c LEFT JOIN public.chat_scene_sessions s ON s.chat_id=c.chat_id AND s.scene_session_id=c.active_scene_session_id LEFT JOIN app_private.account_merge_archived_chats a ON a.chat_id=c.chat_id`;
-function publicChat(r: Row): WebChat { return {chat_code:r.chat_code,origin:r.source==='web'?'web':'telegram',character_i:Number(r.character_i),scene_mode:r.scene_mode,scene_session_id:r.scene_session_id,turn_no:Number(r.turn_no),scene_turn_no:Number(r.scene_turn_no),updated_at:iso(r.updated_at)!,...(r.archived_by_merge?{archived_by_merge:true}:{})}; }
+const chatSelect = `SELECT c.chat_id, c.chat_code, c.character_i, c.source, s.scene_mode, c.active_scene_session_id AS scene_session_id, c.current_turn_no AS turn_no,c.scene_turn_no,c.updated_at::text FROM public.chat_state c LEFT JOIN public.chat_scene_sessions s ON s.chat_id=c.chat_id AND s.scene_session_id=c.active_scene_session_id`;
+function publicChat(r: Row): WebChat { return {chat_code:r.chat_code,origin:r.source==='web'?'web':'telegram',character_i:Number(r.character_i),scene_mode:r.scene_mode,scene_session_id:r.scene_session_id,turn_no:Number(r.turn_no),scene_turn_no:Number(r.scene_turn_no),updated_at:iso(r.updated_at)!}; }
 function operation(r: Row, code: string): WebOperation { return {operation_id:r.event_id,event_id:r.event_id,status:r.status,action:r.action,chat_code:code,...(r.client_message_id?{client_message_id:r.client_message_id}:{}),...(r.error_code?{error_code:r.error_code}:{})}; }
 export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
  constructor(private readonly query: typeof sql = sql) {
@@ -50,7 +50,7 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
  async getCharacter(userId: string, characterId: number) {const c=(await this.listCharacters(userId)).find(x=>x.character_i===characterId);if(!c)throw new WebError(404,'character_not_found');return c;}
  async listChats(userId:string){return this.listChatSummaries(userId);}
  async listChatSummaries(userId:string):Promise<WebChatSummary[]>{
-  const result=await rows(this.query,`WITH history_chats AS (${chatSelect} WHERE c.user_id=$1 AND c.character_i IS NOT NULL AND (c.is_active OR a.chat_id IS NOT NULL)),
+  const result=await rows(this.query,`WITH history_chats AS (${chatSelect} WHERE c.user_id=$1 AND c.character_i IS NOT NULL AND c.is_active),
    ${WEB_HISTORY_CTE},
    visible_read AS (SELECT a.* FROM app_private.web_activity a JOIN history h ON h.chat_id=a.chat_id AND h.id=a.last_read_message_id),
    latest AS (SELECT DISTINCT ON (chat_id) chat_id,to_jsonb(h)||jsonb_build_object('created_text',created_at::text) AS last_message FROM history h ORDER BY chat_id,created_at DESC,id DESC),
@@ -58,12 +58,12 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
     WHERE h.role='assistant' AND (h.created_at,h.id)>(COALESCE(a.last_read_at,'-infinity'::timestamptz),COALESCE(a.last_read_message_id,'')) GROUP BY h.chat_id)
    SELECT c.*,l.last_message,COALESCE(n.unread_count,0) AS unread_count,a.last_read_message_id FROM history_chats c
    LEFT JOIN latest l USING(chat_id) LEFT JOIN unread n USING(chat_id) LEFT JOIN visible_read a USING(chat_id)
-   ORDER BY c.archived_by_merge,CASE WHEN EXISTS(SELECT 1 FROM app_private.account_merges m WHERE m.target_user_id=$1)
+   ORDER BY CASE WHEN EXISTS(SELECT 1 FROM app_private.account_merges m WHERE m.target_user_id=$1)
      THEN app_private.chat_last_visible_activity(c.chat_id) END DESC NULLS LAST,c.updated_at DESC,c.chat_id`,[userId]);
   return result.map(row=>({...publicChat(row),last_message:row.last_message?mapHistoryMessage(row.last_message):null,unread_count:Number(row.unread_count),last_read_message_id:row.last_read_message_id??null}));
  }
  private async owned(db: DB,userId:string,code:string,lock=false): Promise<Row> {
-  const c=(await rows(db,chatSelect+` WHERE c.user_id=$1 AND c.chat_code=$2 AND c.character_i IS NOT NULL AND (c.is_active OR a.chat_id IS NOT NULL)`+(lock?' FOR UPDATE OF c':''),[userId,code]))[0];
+  const c=(await rows(db,chatSelect+` WHERE c.user_id=$1 AND c.chat_code=$2 AND c.character_i IS NOT NULL AND c.is_active`+(lock?' FOR UPDATE OF c':''),[userId,code]))[0];
   if(!c)throw new WebError(404,'chat_not_found'); return c;
  }
  async getChat(userId:string,code:string){return publicChat(await this.owned(this.query,userId,code));}
@@ -103,7 +103,6 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    if(existing.fingerprint!==fingerprint&&!legacy)throw new WebError(409,'idempotency_conflict');
    return operation(existing,c.chat_code);
   }
-  if(c.archived_by_merge)throw new WebError(409,'chat_archived');
   const eventId=randomUUID();
   if(action==='message'){
    const limits = config.DAILY_FREE_LIMITS_JSON;

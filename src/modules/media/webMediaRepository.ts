@@ -152,7 +152,7 @@ export async function historyPanelMedia(query:typeof sql,userId:string,c:{chat_i
 }
 
 export async function gallery(query:typeof sql,videos:WebVideoAccess,userId:string,code:string){
- const c=await loadWebCommerceContext(query,userId,code,false,'history');
+ const c=await loadWebCommerceContext(query,userId,code);
  const offers=await r(query,`SELECT o.media_id::text,o.sku,o.scene_session_id,o.created_at::text,o.conditions,${panelColumns}
   FROM app_private.web_media_offers o WHERE o.user_id=$1 AND o.chat_id=$2
   WINDOW panel AS (${panelWindow}) ORDER BY o.created_at,o.media_id`,[userId,c.chat_id]);

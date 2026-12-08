@@ -5680,9 +5680,6 @@
               "string",
               "null"
             ]
-          },
-          "archived_by_merge": {
-            "type": "boolean"
           }
         },
         "required": [
