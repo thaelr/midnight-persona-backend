@@ -85,7 +85,7 @@ export class WebCommerceService {
     : !rights.full_active&&p.subscription_tier==='full'?(upgrade&&(Number(upgrade.amount_rub)>0 || credits&&webProductPrice(p,'CRD',upgrade).amount!=null)?'upgrade':'new')
     : undefined;
    const panel=context!=null && (p.kind==='subscription'?p.show_in_panel!==false && (action==='new'||action==='upgrade')
-    : ['scene_unlock','video_unlock','video_pass'].includes(p.feature_key??''));
+    : ['scene_unlock','video_unlock','video_pass','fast_scene_skip'].includes(p.feature_key??''));
    const rub=webProductPrice(p,'RUB');
    const credit=webProductPrice(p,'CRD',action==='upgrade'?upgrade:null);
    const external=(!credits||p.kind==='subscription') && rub.amount!=null &&

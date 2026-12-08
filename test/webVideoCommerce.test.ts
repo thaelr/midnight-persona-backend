@@ -26,10 +26,10 @@ const photo='11111111-1111-4111-8111-111111111111', video='22222222-2222-4222-82
 const context={chat_id:100,chat_code:'c0000001',character_i:1,scene_session_id:'scene-a',turn_no:5,scene_turn_no:3,scene_mode:'fast' as const};
 const rights={subscription_sku:'base',subscription_until:'2099-01-01T00:00:00Z',full_active:false};
 const plans=[{sku:'video',kind:'feature',feature_key:'video_unlock',amount_xtr:20,amount_rub:200,title:'Video',description:'One video'}, {sku:'pass',kind:'feature',feature_key:'video_pass',amount_xtr:50,amount_rub:500,title:'VideoPass',description:'Current scene'}, {sku:'full',kind:'subscription',subscription_tier:'full',subscription_days:30,amount_xtr:85,amount_rub:850,upgrade_full_amount_xtr:85.25,upgrade_full_amount_rub:850.25,title:'Full',description:'Base and video'}];
-function fixture(){
+function fixture(mode:'fast'|'roleplay'='fast'){
  let saved:WebPurchase|undefined;
  const repo={
-  getContext:async()=>context, getEntitlements:async()=>rights,
+  getContext:async()=>({...context,scene_mode:mode}), getEntitlements:async()=>rights,
   getOffer:async()=>({...context,media_id:photo,media_signature:'lounge_close_sitting_dress_front',panel_id:-10,sku:'photo'}),
   findByClient:async()=>saved??null,findFreeFeature:async()=>null,redeemFreeFeature:async()=>({available:false}),claimCreation:async()=>false,
   createOrGet:async(_u:string,_c:string,fingerprint:string,quote:WebCommerceQuote,provider:string)=>{saved={purchase_id:'44444444-4444-4444-8444-444444444444',quote,provider,chat_id:100,payment_token:'invoice',status:'created',fingerprint,created_at:'2026-10-28T00:00:00Z',updated_at:'2026-10-28T00:00:00Z'} as WebPurchase;return {purchase:saved,created:true};},
@@ -68,6 +68,22 @@ test('Web upgrade subtracts nominal Base and freezes independent discounts witho
 test('Web catalog preserves subscription descriptions and exposes an explicit upgrade quote',async()=>{
  const f=fixture();const catalog=await f.service.catalog('u0000001',context.chat_code);const full=catalog.products.find(p=>p.sku==='full');
  assert.equal(full?.description,'Base and video');assert.equal(full?.upgrade?.base_sku,'base');assert.equal(full?.subscription_days,30);
+});
+
+test('Web catalog exposes scene skip in the media panel only for a Fast chat',async()=>{
+ for(const mode of ['fast','roleplay'] as const){
+  const {service}=fixture(mode);
+  service.decisions.webProductPlans=async()=>[{sku:'skip',kind:'feature',feature_key:'fast_scene_skip',
+   title:'Skip',description:'',amount_rub:200,amount_xtr:20,original_amount_rub:200,promo_key:null}];
+  const catalog=await service.catalog('u0000001',context.chat_code);
+  const skip=catalog.products.find(p=>p.kind==='feature'&&p.sku==='skip');
+  if(mode==='fast'){
+   assert.ok(skip&&'scene_session_id' in skip);
+   assert.equal(skip.show_in_panel,true);
+   assert.equal(skip.scene_session_id,context.scene_session_id);
+  }else assert.equal(skip,undefined);
+  assert.equal((await service.catalog('u0000001')).products.some(p=>p.sku==='skip'),false);
+ }
 });
 
 test('free feature redemption accepts no fictitious payment provider and otherwise requests checkout',async()=>{
