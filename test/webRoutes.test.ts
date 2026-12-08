@@ -19,6 +19,8 @@ function createApp(overrides: Partial<WebRepositoryContract> = {}) {
     async bootstrap(value) { calls.push({ method: "bootstrap", args: [value] }); return profile; },
     async resolveIdentity(id) { assert.equal(id, identity.auth_user_id); return profile.user_id; },
     async getMe(id) { assert.equal(id, profile.user_id); return profile; },
+    async acknowledgeAccountMerge(id, mergeId) { calls.push({ method: "ack", args: [id, mergeId] }); },
+    async recordContentView(id, code, view) { owned(id, code); calls.push({ method: "view", args: [id, code, view] }); },
     async updateMe(id, patch) { calls.push({ method: "updateMe", args: [id, patch] }); return { ...profile, ...patch }; },
     async confirmAge(id) { calls.push({ method: "confirmAge", args: [id] }); return profile; },
     async acceptTerms(id) { calls.push({ method: "acceptTerms", args: [id] }); return profile; },

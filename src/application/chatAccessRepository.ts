@@ -355,10 +355,10 @@ export class ChatAccessRepository {
           WHEN account.terms_accepted_at IS NULL THEN NULL
           ELSE to_char(account.terms_accepted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
         END AS terms_accepted_at,
-        account.subscription_sku,
+        plan.sku AS subscription_sku,
         CASE
-          WHEN account.subscription_until IS NULL THEN NULL
-          ELSE to_char(account.subscription_until AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          WHEN plan.expires_at IS NULL THEN NULL
+          ELSE to_char(plan.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
         END AS subscription_until,
         (
           account.subscription_until IS NOT NULL
@@ -396,6 +396,7 @@ export class ChatAccessRepository {
       FROM target t
       LEFT JOIN public.users account
         ON account.user_id = ${routing.user_id}::varchar(8)
+      LEFT JOIN LATERAL app_private.subscription_plan(account,statement_timestamp()) plan ON TRUE
       LEFT JOIN active_scene ON TRUE
     `;
 

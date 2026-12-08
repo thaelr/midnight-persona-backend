@@ -409,6 +409,62 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   assert.equal(providerCreates.mock.callCount(),1);
   await paid(id);assert.equal((await read(alias)).json().status,'fulfilled');
  });
+ await t.test('a pre-merge checkout retains both receipt keys and applies a late Full payment once',async(st)=>{
+  const source=await owner(),web=await owner(),foreign=await owner();
+  const tg=String(7800000000000+Math.floor(Math.random()*100000000));
+  const client=randomUUID(),alias=randomUUID();
+  const countCreates=st.mock.method(provider,'create');
+  await db`INSERT INTO public.user_identities(user_id,provider,external_id) VALUES(${source.userId},'telegram',${tg})`;
+  await db`UPDATE public.users SET subscription_sku='test_base_14',subscription_until=now()+interval '10 days' WHERE user_id=${web.userId}`;
+  const input={client_message_id:client,sku:'test_full_video',provider:'test_video'};
+  const purchase=await checkout(source.userId,input);
+  assert.ok('purchase_id' in purchase);
+  const id=purchase.purchase_id;
+  assert.equal((await checkout(source.userId,{...input,client_message_id:alias}) as {purchase_id:string}).purchase_id,id);
+  const original=await repo.getById(id);
+  await accounts.bootstrap({...web.identity,auth_methods:['email','telegram'],verified_telegram_id:tg});
+  assert.equal((await repo.getOwned(web.userId,id)).user_id,source.userId);
+  await assert.rejects(repo.getOwned(foreign.userId,id),{code:'purchase_not_found'});
+  for(const key of [client,alias]){
+   assert.equal((await repo.findByClient(web.userId,key))?.purchase_id,id);
+   assert.equal((await checkout(web.userId,{...input,client_message_id:key}) as {purchase_id:string}).purchase_id,id);
+  }
+  await paid(id);
+  const [first]=await db`SELECT subscription_until::text AS until FROM public.users WHERE user_id=${web.userId}`;
+  await paid(id);
+  const [after]=await db`SELECT subscription_until::text AS until,subscription_until>now()+interval '39 days' AS kept_base
+    FROM public.users WHERE user_id=${web.userId}`;
+  assert.deepEqual([after!.until,after!.kept_base],[first!.until,true]);
+  assert.equal((await service.entitlements(web.userId)).full_active,true);
+  const settled=await repo.getOwned(web.userId,id);
+  assert.deepEqual([settled.payment_token,settled.quote,settled.user_id,settled.status],[original!.payment_token,original!.quote,source.userId,'fulfilled']);
+  assert.equal(countCreates.mock.callCount(),1);
+ });
+ await t.test('independent pending Base queues behind the other profile’s Full despite a same-SKU credit receipt',async()=>{
+  const source=await owner(),web=await owner(true);
+  const tg=String(7800000000000+Math.floor(Math.random()*100000000));
+  await db`INSERT INTO public.user_identities(user_id,provider,external_id) VALUES(${source.userId},'telegram',${tg})`;
+  const idempotency=randomUUID(),sku='test_base_14';
+  const order=await checkout(source.userId,{client_message_id:idempotency,sku,provider:'test_video'});
+  assert.ok('purchase_id' in order);
+  const prior=await repo.getById(order.purchase_id);
+  const [duplicate]=await db`INSERT INTO public.interaction_tokens(token,kind,action_kind,sku,status,payment_source,amount,currency,payload_json)
+   VALUES(${'separate-base-'+randomUUID()},'invoice_payload','subscription_payment',${sku},'fulfilled','credits',500,'CRD',
+     ${db.json({source:'web',user_id:web.userId,purchase_id:randomUUID()})}) RETURNING token,payload_json`;
+  await db`INSERT INTO app_private.web_purchases(purchase_id,user_id,client_id,fingerprint,provider,payment_token,quote,status)
+    VALUES(${duplicate!.payload_json.purchase_id},${web.userId},${randomUUID()},'separate-settlement','credits',${duplicate!.token},
+       ${db.json({kind:'subscription',sku,amount:'500',currency:'CRD',subscription_days:14})},'fulfilled')`;
+  await db`UPDATE public.users SET subscription_sku='test_full_video',subscription_until=now()+interval '15 days',
+     subscription_tier='full',subscription_tier_sku='test_full_video' WHERE user_id=${web.userId}`;
+  await accounts.bootstrap({...web.identity,auth_methods:['email','telegram'],verified_telegram_id:tg});
+  await paid(order.purchase_id);await paid(order.purchase_id);
+  const result=await repo.getOwned(web.userId,order.purchase_id);
+  assert.deepEqual([result.status,result.error_code,result.quote,result.payment_token],['fulfilled',null,prior!.quote,prior!.payment_token]);
+  assert.equal((await service.entitlements(web.userId)).full_active,true);
+  const [period]=await db`SELECT p.sku,p.ends_at-p.starts_at=interval '14 days' AS exact
+    FROM app_private.account_subscription_periods p WHERE p.user_id=${web.userId} AND p.tier='base'`;
+  assert.equal(period?.sku,sku);assert.equal(period?.exact,true);
+ });
  await t.test('photo panels preserve native ordering, five-photo limit, locked offers, entitlements and idempotent navigation',async()=>{
   const o=await owner(),foreign=await owner(),signature='panel-'+randomUUID(),common=new MediaCommerceRepository(db);
   const ids=Array.from({length:6},()=>randomUUID());

@@ -205,15 +205,16 @@ export class MediaInteractionTokenRepository {
     chatId: number | null,
   ): Promise<LoadedInvoiceToken | null> {
     const rows = await this.query<LoadedInvoiceToken[]>`
-      SELECT *
+      SELECT invoice.*, app_private.can_queue_base(invoice.token) AS merged_base_invoice
       FROM public.media_load_invoice_token(
         ${token}::text,
         ${chatId}::bigint
-      )
+      ) invoice
     `;
     const row = rows[0] ?? null;
     return row
       ? {
+          ...(row.merged_base_invoice?{merged_base_invoice:true}:{}),
           requested_token: row.requested_token,
           token: row.token,
           kind: row.kind,
@@ -244,15 +245,16 @@ export class MediaInteractionTokenRepository {
     externalPaymentId: string | null,
   ): Promise<LoadedInvoiceToken | null> {
     const rows = await this.query<LoadedInvoiceToken[]>`
-      SELECT *
+      SELECT invoice.*, app_private.can_queue_base(invoice.token) AS merged_base_invoice
       FROM public.media_load_invoice_token_by_external_payment_id(
         ${externalPaymentId}::text
-      )
+      ) invoice
     `;
 
     const row = rows[0] ?? null;
     return row
       ? {
+          ...(row.merged_base_invoice?{merged_base_invoice:true}:{}),
           requested_token: row.requested_token,
           token: row.token,
           kind: row.kind,
@@ -308,10 +310,9 @@ export class MediaInteractionTokenRepository {
       WHERE cs.chat_id = ${chatId}::bigint
         AND NOT (${tier === 'base'} AND EXISTS (
           SELECT 1 FROM public.users account
+          CROSS JOIN LATERAL app_private.subscription_plan(account,statement_timestamp()) plan
           WHERE account.user_id = cs.user_id
-            AND account.subscription_until > now()
-            AND account.subscription_tier = 'full'
-            AND account.subscription_tier_sku = account.subscription_sku
+            AND plan.expires_at > now() AND plan.tier='full'
         ))
       LIMIT 1
     `;
@@ -368,10 +369,10 @@ export class MediaInteractionTokenRepository {
     }
 
     const rows = await this.query<StoredInvoiceToken[]>`
-      SELECT *
+      SELECT invoice.*,app_private.can_queue_base(invoice.token) AS merged_base_invoice
       FROM public.media_load_stored_invoice_tokens(
         ${sql.json(asJsonValue(tokens))}
-      )
+      ) invoice
     `;
 
     return rows.map((row) => ({

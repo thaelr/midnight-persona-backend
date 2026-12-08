@@ -112,7 +112,7 @@ export async function evaluatePrecheckout(repository: MediaRepository, videos: V
             sku: normalizeString(tokenRow?.sku),
             invoice_status: normalizeString(tokenRow?.status),
           },
-          () => repository.loadActiveSubscriptionOfferId(chatId, invoiceSubscriptionTier(payload)),
+          () => repository.loadActiveSubscriptionOfferId(chatId, tokenRow?.merged_base_invoice ? undefined : invoiceSubscriptionTier(payload)),
         );
         if (!offerId || activeOfferId !== offerId) {
           validation = {

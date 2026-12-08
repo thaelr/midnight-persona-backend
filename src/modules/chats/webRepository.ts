@@ -1,5 +1,6 @@
 import { admitMessage, webMessageLimit, webMessageQuota } from '../access/messageQuota.js';
-import { resolveIdentity, bootstrap, getMe, updateMe, confirmAge, acceptTerms, consents } from '../accounts/webAccounts.js';
+import { resolveIdentity, resolveRequestIdentity, acknowledgeAccountMerge, bootstrap, getMe, updateMe, confirmAge, acceptTerms, consents } from '../accounts/webAccounts.js';
+import { recordContentView } from '../media/contentViews.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { sql } from '../../db.js';
 import { config } from '../../config.js';
@@ -20,7 +21,9 @@ function publicChat(r: Row): WebChat { return {chat_code:r.chat_code,origin:r.so
 function operation(r: Row, code: string): WebOperation { return {operation_id:r.event_id,event_id:r.event_id,status:r.status,action:r.action,chat_code:code,...(r.client_message_id?{client_message_id:r.client_message_id}:{}),...(r.error_code?{error_code:r.error_code}:{})}; }
 export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
  constructor(private readonly query: typeof sql = sql) {
-    this.resolveIdentity = resolveIdentity.bind(null, query);
+    this.resolveIdentity = resolveRequestIdentity.bind(null, query);
+    this.acknowledgeAccountMerge = acknowledgeAccountMerge.bind(null, query);
+    this.recordContentView = recordContentView.bind(null, query);
     this.bootstrap = bootstrap.bind(null, query);
     this.getMe = getMe.bind(null, query);
     this.updateMe = updateMe.bind(null, query);
@@ -28,6 +31,8 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
     this.acceptTerms = acceptTerms.bind(null, query);
   }
  readonly resolveIdentity;
+ readonly acknowledgeAccountMerge;
+ readonly recordContentView;
  readonly bootstrap;
  readonly getMe;
  
@@ -52,7 +57,9 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    unread AS (SELECT h.chat_id,count(*)::int AS unread_count FROM history h LEFT JOIN visible_read a USING(chat_id)
     WHERE h.role='assistant' AND (h.created_at,h.id)>(COALESCE(a.last_read_at,'-infinity'::timestamptz),COALESCE(a.last_read_message_id,'')) GROUP BY h.chat_id)
    SELECT c.*,l.last_message,COALESCE(n.unread_count,0) AS unread_count,a.last_read_message_id FROM history_chats c
-   LEFT JOIN latest l USING(chat_id) LEFT JOIN unread n USING(chat_id) LEFT JOIN visible_read a USING(chat_id) ORDER BY c.updated_at DESC`,[userId]);
+   LEFT JOIN latest l USING(chat_id) LEFT JOIN unread n USING(chat_id) LEFT JOIN visible_read a USING(chat_id)
+   ORDER BY CASE WHEN EXISTS(SELECT 1 FROM app_private.account_merges m WHERE m.target_user_id=$1)
+     THEN app_private.chat_last_visible_activity(c.chat_id) END DESC NULLS LAST,c.updated_at DESC,c.chat_id`,[userId]);
   return result.map(row=>({...publicChat(row),last_message:row.last_message?mapHistoryMessage(row.last_message):null,unread_count:Number(row.unread_count),last_read_message_id:row.last_read_message_id??null}));
  }
  private async owned(db: DB,userId:string,code:string,lock=false): Promise<Row> {

@@ -43,7 +43,8 @@ export class MediaPaymentRepository {
       if (paid && full.get(input.chat_id) && invoiceSubscriptionTier(paid.payload_json) === 'base') {
         // Persist the conflict together with the provider's successful claim, even if fulfillment never starts.
         await tx`UPDATE public.interaction_tokens SET failure_reason = 'paid_subscription_requires_review'
-          WHERE token = ${paid.token} AND chat_id = ${paid.chat_id}::bigint AND status = 'paid'`;
+          WHERE token = ${paid.token} AND chat_id = ${paid.chat_id}::bigint AND status = 'paid'
+            AND NOT app_private.can_queue_base(token)`;
       }
       return paid ?? null;
     });

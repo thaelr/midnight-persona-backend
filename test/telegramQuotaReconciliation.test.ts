@@ -12,7 +12,7 @@ const telegramId=()=>String(BigInt('0x'+randomUUID().replaceAll('-','').slice(0,
 test('proved reconciliation accounts for each committed admission once under both lock orders',{skip:!url},async()=>{
  const target=new URL(url!);
  assert.ok(['localhost','127.0.0.1'].includes(target.hostname) && target.pathname.includes('test'));
- const db=postgres(url!,{prepare:false,max:8,onnotice:()=>{}});
+ const db=postgres(url!,{prepare:false,max:8,onnotice:()=>{},connection:{'app_private.merge_base_order':'{}'}});
  const account=async(provider:string,external:string)=>{
   const [u]=await db`insert into public.users(display_name) values ('Continuity fixture') returning user_id`;
   await db`insert into public.user_identities(user_id,provider,external_id) values (${u!.user_id},${provider},${external})`;
@@ -44,12 +44,12 @@ test('proved reconciliation accounts for each committed admission once under bot
     assert.deepEqual(await bootstrap(otherAuth,tg),{status:'linked',user_id:original});
    }
    await admit(web,wc,'web');await admit(original,otherChat,'web');
-   assert.deepEqual(await bootstrap(auth,tg),{status:'error',code:'telegram_identity_conflict'});
    assert.equal((await db`select is_active from public.chat_state where chat_id=${tc}`)[0]!.is_active,true);
    const c=await challenge(web,auth),proof=hash(),accepted=randomUUID();
    const first=await db.reserve();await first`BEGIN`;
    try{
     assert.equal((await admitMessage(first,original,tc,'telegram',accepted,zone,20)).allowed,true);
+    assert.equal((await bootstrap(auth,tg)).code,'account_busy');
     assert.equal((await confirm(db,web,auth,c,tg,proof)).code,'account_busy');
     assert.equal((await db`select consumed_at from app_private.web_telegram_link_challenges where challenge_hash=${c}`)[0]!.consumed_at,null);
     await first`COMMIT`;
@@ -58,7 +58,7 @@ test('proved reconciliation accounts for each committed admission once under bot
    const merger=await db.reserve(),late=await db.reserve();await merger`BEGIN`;await late`BEGIN`;
    try{
     const linked=await confirm(merger,web,auth,c,tg,proof);
-    assert.deepEqual(linked,{status:'linked',user_id:web});
+    assert.equal(linked.status,'linked');assert.equal(linked.user_id,web);
     const [pid]=await late`select pg_backend_pid() as id`;
     const lateResult=assert.rejects(admitMessage(late,original,tc,'telegram',randomUUID(),zone,20),/chat owner changed/);
     // Prove that admission has reached the DB lock, then commit the merge.
@@ -70,22 +70,21 @@ test('proved reconciliation accounts for each committed admission once under bot
     await merger`COMMIT`;await lateResult;await late`ROLLBACK`;
    }finally{await merger`ROLLBACK`;await late`ROLLBACK`;merger.release();late.release();}
    assert.deepEqual(await confirm(db,web,auth,c,tg,proof),{status:'linked',user_id:web});
-   assert.equal((await admit(original,tc,'telegram',accepted)).allowed,true);
-   assert.equal(await usage(web),keepOtherLogin?2:3);assert.equal(await usage(original),keepOtherLogin?1:0);
+   assert.equal((await admit(web,tc,'telegram',accepted)).allowed,true);
+   assert.equal(await usage(web),3);assert.equal(await usage(original),0);
    const [old]=await db`select user_id,is_active,active_scene_session_id,telegram_account_user_id from public.chat_state where chat_id=${tc}`;
-   assert.deepEqual(old,{user_id:original,is_active:false,active_scene_session_id:null,telegram_account_user_id:web});
+   assert.equal(old!.user_id,web);assert.equal(old!.is_active,false);assert.ok(old!.active_scene_session_id);
    const [row]=await db`select user_id,chat_id::text,quota_owner_user_id from app_private.message_admissions where source='telegram' and message_key=${accepted}`;
    assert.deepEqual(row,{user_id:original,chat_id:String(tc),quota_owner_user_id:web});
    assert.deepEqual((await db`select active_scene_session_id from public.chat_state where chat_id=${wc}`)[0],before);
    assert.deepEqual(await bootstrap(auth,tg),{status:'linked',user_id:web});
 
-   // Linking the same Telegram identity again carries its old receipt through
-   // the intermediate owner; that owner's separate Web login keeps its Web spend.
+   // Quota follows all merged profiles; each retained receipt counts once.
    const anotherAuth=randomUUID(),next=await account('supabase',anotherAuth);await chat(next,1);
    const nextChallenge=await challenge(next,anotherAuth);
    assert.equal((await confirm(db,next,anotherAuth,nextChallenge,tg,hash())).user_id,next);
-   assert.equal(await usage(next),1);assert.equal(await usage(web),keepOtherLogin?1:2);
-   assert.equal(await usage(original),keepOtherLogin?1:0);
+   assert.equal(await usage(next),3);assert.equal(await usage(web),0);
+   assert.equal(await usage(original),0);
   }
  }finally{await db.end();}
 });

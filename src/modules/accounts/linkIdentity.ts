@@ -1,3 +1,4 @@
+import {mergeBaseOrder} from '../products/plans.js';
 import { sql } from '../../db.js';
 import { WebError } from '../../web/types.js';
 import type { LinkChallenge } from '../../web/featuresTypes.js';
@@ -28,8 +29,12 @@ export async function telegramChallenge(query: typeof sql, userId: string, authU
 export async function completeTelegramLink(query: typeof sql, userId: string, authUserId: string, hash: string, telegramId: string, proofHash: string) {
     let row: Row | undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
-      row = (await query.unsafe<Row[]>('SELECT app_private.web_complete_telegram_link($1::varchar,$2::text,$3::text,$4::text,$5::text) AS result',
-        [userId, authUserId, hash, telegramId, proofHash]))[0];
+      row = await query.begin(async tx=>{
+        await tx.unsafe("SELECT set_config('app_private.merge_base_order',$1,true)",[JSON.stringify(mergeBaseOrder())]);
+        const [result]=await tx.unsafe<Row[]>('SELECT app_private.web_complete_telegram_link($1::varchar,$2::text,$3::text,$4::text,$5::text) AS result',
+          [userId, authUserId, hash, telegramId, proofHash]);
+        return result;
+      });
       if (row?.result?.code !== 'account_busy' || attempt === 2) break;
       // SQL explicitly reports this only before any state change. Preserve proof.
       await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
