@@ -54,7 +54,7 @@ export async function admitMessage(
   `, [chatId, userId]);
   const subscriptionActive = rights?.subscription_active === true;
   const sceneAccessActive = rights?.scene_access_active === true;
-  const existing = await db.unsafe(`SELECT 1 FROM app_private.message_admissions WHERE source=$1 AND message_key=$2 AND chat_id=$3 AND user_id=$4`, [source, messageKey, chatId, userId]);
+  const existing = await db.unsafe(`SELECT 1 FROM app_private.message_admissions WHERE source=$1 AND message_key=$2 AND chat_id=$3 AND COALESCE(quota_owner_user_id,user_id)=$4`, [source, messageKey, chatId, userId]);
   const turnsToday = await loadDailyMessageUsage(db, userId, timeZone, rights!.accepted_at);
   // A previously admitted event stays admitted after a day change or cap expiry.
   if (existing.length) return { allowed: true, turnsToday, subscriptionActive, sceneAccessActive };

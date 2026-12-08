@@ -12,7 +12,7 @@ setMediaPlanFixture('photos',[{...plan,sku:'photo'}]);
 setMediaPlanFixture('actions',[{...plan,sku:'unlock',feature_key:'scene_unlock'},{...plan,sku:'video',feature_key:'video_unlock'},{...plan,sku:'pass',feature_key:'video_pass'}]);
 process.env.SBP_ENABLED='false';
 const {config}=await import('../src/config.js');
-const {calculateFullUpgrade,roundUpgradePrice,resolveSubscriptionPlans}=await import('../src/modules/products/plans.js');
+const {calculateFullUpgrade,roundUpgradePrice,resolveSubscriptionPlans,mergeBaseOrder}=await import('../src/modules/products/plans.js');
 const {MediaCommerceDecisionService}=await import('../src/application/mediaCommerceDecision.js');
 const {buildSubscriptionPaymentInputs,getPaymentPrices}=await import('../src/modules/commerce/subscriptionFlow.js');
 const {runWithMediaLocalization}=await import('../src/mediaLocalization.js');
@@ -120,6 +120,28 @@ function setup(overrides:Partial<VideoContext>={}, paidSceneUnlockToken: string 
 test('upgrade uses nominal Base separately per currency, no remaining-term factor',()=>{
   assert.deepEqual(calculateFullUpgrade({amount_xtr:600,amount_rub:1600},{amount_xtr:200,amount_rub:700},10),{amount_xtr:369,amount_rub:819,amount_crd:null,original_amount_crd:null});
   assert.deepEqual(calculateFullUpgrade({amount_xtr:100,amount_rub:10},{amount_xtr:100,amount_rub:20},0),{amount_xtr:0,amount_rub:0,amount_crd:null,original_amount_crd:null});
+});
+test('merged Base order uses existing per-currency upgrade amounts and preserves ties',()=>{
+  const original=config.MEDIA_SUBSCRIPTION_PLANS_JSON;
+  const base=original.find(plan=>plan.sku==='base')!;
+  const full=original.find(plan=>plan.tier==='full')!;
+  try {
+    config.MEDIA_SUBSCRIPTION_PLANS_JSON=[
+      {...base,sku:'short',amount_xtr:100,amount_rub:200,amount_crd:100},
+      {...base,sku:'best',amount_xtr:250,amount_rub:400,amount_crd:300},
+      {...base,sku:'same-as-best',amount_xtr:250,amount_rub:400,amount_crd:300},
+      {...base,sku:'unavailable',amount_xtr:10000,amount_rub:10000,amount_crd:10000},
+      {...full,amount_xtr:700,amount_rub:1200,amount_crd:800},
+    ];
+    const order=mergeBaseOrder();
+    assert.ok(order.best!<order.short!);
+    assert.equal(order.best,order['same-as-best']);
+    assert.ok(order.short!<order.unavailable!,'a zero, non-payable quote does not become the cheapest upgrade');
+    // Different rails can disagree. Neither customer's offer dominates the other.
+    config.MEDIA_SUBSCRIPTION_PLANS_JSON=[{...base,sku:'a',amount_xtr:250,amount_rub:100},
+      {...base,sku:'b',amount_xtr:100,amount_rub:250},full];
+    assert.equal(mergeBaseOrder().a,mergeBaseOrder().b);
+  } finally { config.MEDIA_SUBSCRIPTION_PLANS_JSON=original; }
 });
 test('ending 9 rounding is predictable and never undercharges positive raw value',()=>{
   for(const value of [0.01,1,8.9,9,9.0001,10,18.99,19,199.7,10000]){

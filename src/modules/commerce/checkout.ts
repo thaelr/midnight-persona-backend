@@ -109,7 +109,7 @@ async function legacySbpContextIsPayable(repository: MediaRepository, videos: Vi
           sku: normalizeString(row.sku),
           invoice_status: normalizeString(row.status),
         },
-        () => repository.loadActiveSubscriptionOfferId(row.chat_id, invoiceSubscriptionTier(payload)),
+        () => repository.loadActiveSubscriptionOfferId(row.chat_id, row.merged_base_invoice ? undefined : invoiceSubscriptionTier(payload)),
       );
       return activeOfferId === offerId;
     }
@@ -314,7 +314,7 @@ export async function resolveSbpCheckout(repository: MediaRepository, videos: Vi
       const rights = await runRepositoryOperation('sbpRedirect.loadSceneAccessStatus', {
         chat_id: resolvedRow.chat_id, payment_kind: 'subscription', sku: resolvedRow.sku, invoice_status: resolvedRow.status,
       }, () => repository.loadSceneAccessStatus({chat_id: resolvedRow.chat_id, scene_session_id: null}));
-      if (baseConflictsWithFull('base', rights?.full_active === true)) {
+      if (!resolvedRow.merged_base_invoice && baseConflictsWithFull('base', rights?.full_active === true)) {
         throw new MediaCommerceOperationError('Base is unavailable during Full', 'sbpRedirect.validateCheckoutEligibility', 'sbp_invoice_not_payable');
       }
     }

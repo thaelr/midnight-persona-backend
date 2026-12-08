@@ -415,6 +415,7 @@ export interface MediaContext {
 }
 
 export interface StoredInvoiceToken {
+  merged_base_invoice?: boolean;
   token: string;
   kind: string;
   chat_id: number;
@@ -444,6 +445,7 @@ export interface StoredInvoiceToken {
 }
 
 export interface LoadedInvoiceToken {
+  merged_base_invoice?: boolean;
   requested_token: string | null;
   token: string | null;
   kind: string | null;

@@ -189,9 +189,20 @@ test('HTTP account continuity with verified Supabase responses and real PostgreS
     const otherAuth=randomUUID(), other=guest(otherAuth);
     await bootstrap(other);
     assert.equal((await app.inject({url:'/web/chats/'+code,headers:other})).statusCode,404);
-    const conflicted=telegramUser(otherAuth,tg);
-    assert.equal((await bootstrap(conflicted)).json().error,'telegram_identity_conflict');
-    assert.equal((await profile(conflicted)).json().error,'telegram_identity_conflict');
+    const proved=telegramUser(otherAuth,tg);
+    const merged=(await bootstrap(proved)).json();
+    assert.equal(merged.user_id,ownerId);
+    assert.ok(merged.pending_account_merge?.merge_id);
+    assert.deepEqual((await profile(proved)).json().pending_account_merge,merged.pending_account_merge);
+    const unrelated=guest(); await bootstrap(unrelated);
+    assert.equal((await app.inject({method:'POST',url:'/web/me/account-merge/ack',headers:unrelated,
+      payload:{merge_id:merged.pending_account_merge.merge_id}})).statusCode,404);
+    for (let i=0;i<2;i++) {
+      const ack=await app.inject({method:'POST',url:'/web/me/account-merge/ack',headers:proved,
+        payload:{merge_id:merged.pending_account_merge.merge_id}});
+      assert.deepEqual(ack.json(),{acknowledged:true});
+    }
+    assert.equal((await bootstrap(proved)).json().pending_account_merge,null);
     const telegram=telegramUser(randomUUID(),tg);
     const first=(await bootstrap(telegram)).json();
     assert.equal(first.user_id,ownerId);
@@ -204,7 +215,7 @@ test('HTTP account continuity with verified Supabase responses and real PostgreS
     assert.equal(after.subscription_offer_reason,'daily_turn_limit');
     assert.equal(after.turn_limit,10);
     assert.equal(after.turns_today,11);
-    const outsider=(await profile(other)).json();
+    const outsider=(await profile(unrelated)).json();
     assert.equal(await media.getTelegramWebContinuationUrl(tg,outsider.user_id),null);
     await db`UPDATE public.chat_state SET is_active=false WHERE chat_id=${tg}`;
     assert.equal(await media.getTelegramWebContinuationUrl(tg,ownerId),null);

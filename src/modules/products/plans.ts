@@ -182,6 +182,39 @@ export function calculateFullUpgrade(
   };
 }
 
+/**
+ * Compare upgrade offers only within a currency. An offer wins when it costs
+ * no more on every available rail and strictly less on at least one. An absent
+ * price is not a zero-price quote.
+ */
+export function mergeBaseOrder():Record<string,number> {
+  const full=resolveSubscriptionPlans().find(plan=>plan.tier==='full');
+  if(!full)return {};
+  const entries=config.MEDIA_SUBSCRIPTION_PLANS_JSON.filter(plan=>plan.tier!=='full').map(plan=>{
+    const price=calculateFullUpgrade(full,plan,config.MEDIA_UPGRADE_DISCOUNT_PERCENT);
+    return {sku:plan.sku,prices:[price.amount_crd,price.amount_rub,price.amount_xtr].map(value=>value!=null && value>0?value:null)};
+  });
+  type Entry=(typeof entries)[number];
+  const dominates=(a:Entry,b:Entry)=>{
+    let cheaper=false;
+    for(let i=0;i<a.prices.length;i++){
+      const left=a.prices[i],right=b.prices[i];
+      if(right==null){if(left!=null)cheaper=true;continue;}
+      if(left==null||left>right)return false;
+      if(left<right)cheaper=true;
+    }
+    return cheaper;
+  };
+  const order:Record<string,number>=Object.create(null);
+  let remaining=entries;
+  for(let rank=0;remaining.length;rank++){
+    const first=remaining.filter(a=>!remaining.some(b=>dominates(b,a)));
+    for(const plan of first)order[plan.sku]=rank;
+    remaining=remaining.filter(plan=>!(plan.sku in order));
+  }
+  return order;
+}
+
 export function resolveActionPlanByFeatureKey(
   featureKey: string | null | undefined,
 ): PromotedInvoicePlan<MediaActionPlan> | null {

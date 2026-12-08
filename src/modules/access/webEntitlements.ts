@@ -15,12 +15,13 @@ import {VideoCommerceRepository} from '../media/videoRepository.js';
 type DB=Pick<typeof sql,'unsafe'>;
 export const photoEvents=['media.photo.unlocked.free','media.photo.unlocked.paid','media.photo.unlocked.subscription','media.photo.unlocked.scene_pass'];
 export async function getEntitlements(query:DB,userId:string){
- const [row]=await r(query,`SELECT subscription_sku,subscription_until,entitlements_jsonb AS balances,
-   subscription_until > clock_timestamp() AS subscription_active,
-   subscription_tier,subscription_tier_sku FROM public.users WHERE user_id=$1`,[userId]);
+ const [row]=await r(query,`SELECT plan.sku AS subscription_sku,plan.expires_at AS subscription_until,
+   u.entitlements_jsonb AS balances,plan.expires_at>statement_timestamp() AS subscription_active,plan.tier
+   FROM public.users u CROSS JOIN LATERAL app_private.subscription_plan(u,statement_timestamp()) plan
+   WHERE u.user_id=app_private.account_owner($1::varchar)`,[userId]);
  if(!row)throw new WebError(401,'account_not_found');
  const active=row.subscription_active===true;
- const full=active && row.subscription_tier==='full' && row.subscription_tier_sku===row.subscription_sku;
+ const full=active && row.tier==='full';
  return {subscription_sku:row.subscription_sku,subscription_until:iso(row.subscription_until),balances:row.balances,
    subscription_active:active,subscription_tier:full?'full':'base',full_active:full};
 }
@@ -33,9 +34,19 @@ export function hasSceneFeatureGift(feature:string|undefined,balances:{free_scen
 type FreeFeatureReceipt={available:boolean;fulfilled:boolean;feature_key:string;operation_id?:string;video_delivery_id?:string;reason?:string};
 export const featureToken=(userId:string,clientId:string)=>'web_free_feature_'+createHash('sha256').update(userId+':'+clientId).digest('hex').slice(0,32);
 
+export async function freeFeatureReceipt(db:DB,userId:string,clientId:string){
+ const members=await r(db,'SELECT user_id FROM app_private.account_members($1::varchar)',[userId]);
+ const tokens=members.flatMap(member=>{
+  const token=featureToken(member.user_id,clientId);
+  return [token,'gift:'+token];
+ });
+ const found=await r(db,"SELECT payload_json FROM public.interaction_tokens WHERE token=ANY($1::text[]) AND payload_json ? 'web_receipt' LIMIT 2",[tokens]);
+ if(found.length>1)throw new WebError(409,'idempotency_conflict');
+ return found[0]??null;
+}
+
 export async function findFreeFeature(db:DB,userId:string,clientId:string,identity:string):Promise<FreeFeatureReceipt|null>{
- const token=featureToken(userId,clientId);
- const [row]=await r(db,"SELECT payload_json FROM public.interaction_tokens WHERE token IN ($1,$2) AND payload_json ? 'web_receipt'",[token,'gift:'+token]);
+ const row=await freeFeatureReceipt(db,userId,clientId);
  if(!row)return null;
  if(row.payload_json.request_identity!==identity)throw new WebError(409,'idempotency_conflict');
  return row.payload_json.web_receipt as FreeFeatureReceipt;
@@ -51,6 +62,8 @@ export async function redeemFreeFeature(query:typeof sql,videos:WebVideoAccess,u
    if(previous)return previous;
    const c=await loadWebCommerceContext(tx,userId,quote.chat_code!,true);
    await r(tx,"SELECT user_id FROM public.users WHERE user_id=$1 FOR UPDATE",[userId]);
+   const prior=await findFreeFeature(tx,userId,clientId,identity);
+   if(prior)return prior;
    const save=async(key:string,result:FreeFeatureReceipt)=>{
     await r(tx,"UPDATE public.interaction_tokens SET payload_json=payload_json||$2::text::jsonb WHERE token=$1",[key,JSON.stringify({request_identity:identity,web_receipt:result})]);
     return result;
