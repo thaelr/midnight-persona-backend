@@ -127,6 +127,17 @@ export function registerWebRoutes(app: FastifyInstance, options: WebRoutesOption
       return repository.bootstrap(identities.get(request)!);
     });
     scope.get("/web/me", async (request) => repository.getMe(user(request),identities.get(request)));
+    scope.post("/web/me/account-merge/ack", async request => {
+      const { merge_id } = z.object({ merge_id: z.string().uuid() }).strict().parse(request.body);
+      await repository.acknowledgeAccountMerge(user(request), merge_id);
+      return { acknowledged: true };
+    });
+    scope.post("/web/chats/:chat_code/content-views", async request => {
+      const { chat_code } = codeParams.parse(request.params);
+      const view = z.object({ view_id: z.string().uuid(), kind: z.enum(['photo', 'video']), content_id: z.string().uuid() }).strict().parse(request.body);
+      await repository.recordContentView(user(request), chat_code, view);
+      return { recorded: true };
+    });
     scope.patch("/web/me", async (request) => {
       const patch = z.object({ display_name: z.string().trim().min(1).max(120).optional(), profile_text: z.string().trim().max(2000).optional(), language: localeParam.optional() })
         .strict().refine((value) => Object.keys(value).length > 0).parse(request.body);

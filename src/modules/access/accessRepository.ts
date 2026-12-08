@@ -9,10 +9,13 @@ export async function lockFullSubscriptionState(tx: TransactionSql, chatIds: num
     SELECT chat_id, user_id FROM public.chat_state WHERE chat_id = ANY(${chatIds}::bigint[])
     ORDER BY chat_id FOR SHARE`;
   const userIds = [...new Set(chats.map(chat => chat.user_id))];
+  // Re-read the schedule after any waiter wakes. A lateral projection in the
+  // locking query could still use the pre-commit snapshot of the periods.
+  await tx`SELECT user_id FROM public.users WHERE user_id=ANY(${userIds}::text[]) ORDER BY user_id FOR SHARE`;
   const accounts = await tx<{user_id: string; full_active: boolean}[]>`
-    SELECT user_id, COALESCE(subscription_until > now() AND subscription_tier = 'full'
-      AND subscription_tier_sku = subscription_sku, FALSE) AS full_active
-    FROM public.users WHERE user_id = ANY(${userIds}::text[]) ORDER BY user_id FOR SHARE`;
+    SELECT u.user_id, COALESCE(plan.expires_at > now() AND plan.tier='full',FALSE) AS full_active
+    FROM public.users u CROSS JOIN LATERAL app_private.subscription_plan(u,statement_timestamp()) plan
+    WHERE u.user_id = ANY(${userIds}::text[]) ORDER BY u.user_id`;
   const rights = new Map(accounts.map(account => [account.user_id, account.full_active]));
   const byChat = new Map<number, boolean>();
   for (const chat of chats) {
@@ -83,8 +86,7 @@ export async function loadSceneAccessStatus(query: QueryClient, input: SceneAcce
           account.subscription_until IS NOT NULL
           AND account.subscription_until > now()
         ) AS subscription_active,
-        COALESCE(account.subscription_until > now() AND account.subscription_tier = 'full'
-          AND account.subscription_tier_sku = account.subscription_sku, FALSE) AS full_active,
+        COALESCE(plan.expires_at > now() AND plan.tier='full',FALSE) AS full_active,
         COALESCE((SELECT e.scene_access_active FROM app_private.scene_entitlements(css.chat_id,css.scene_session_id) e), FALSE) AS scene_access_active,
         css.scene_access_payment_token,
         (
@@ -94,6 +96,7 @@ export async function loadSceneAccessStatus(query: QueryClient, input: SceneAcce
       FROM public.chat_state cs
       JOIN public.users account
         ON account.user_id = cs.user_id
+      CROSS JOIN LATERAL app_private.subscription_plan(account,statement_timestamp()) plan
       LEFT JOIN public.chat_scene_sessions css
         ON css.chat_id = cs.chat_id
        AND css.scene_session_id = COALESCE(${input.scene_session_id}::text, cs.active_scene_session_id)

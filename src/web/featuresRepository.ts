@@ -73,7 +73,9 @@ export class WebFeaturesRepository implements WebFeaturesRepositoryContract {
 
   async markRead(userId: string, code: string, messageId: string) {
     return this.query.begin(async tx => {
-      const chat = (await rows(tx, 'SELECT chat_id,active_scene_session_id FROM public.chat_state WHERE user_id=$1 AND chat_code=$2 AND is_active FOR SHARE', [userId, code]))[0];
+      const chat = (await rows(tx, `SELECT c.chat_id,c.active_scene_session_id FROM public.chat_state c
+        WHERE c.user_id=$1 AND c.chat_code=$2 AND (c.is_active OR EXISTS (
+          SELECT 1 FROM app_private.account_merge_archived_chats a WHERE a.chat_id=c.chat_id)) FOR SHARE OF c`, [userId, code]))[0];
       if (!chat) throw new WebError(404, 'chat_not_found');
       const message = (await rows(tx, `${WEB_OWNED_HISTORY_CTE} SELECT id,created_at::text AS created_at FROM history WHERE id=$3`, [String(chat.chat_id),chat.active_scene_session_id,messageId]))[0];
       if (!message) throw new WebError(404, 'message_not_found');

@@ -3,8 +3,10 @@ export type WebAction = 'scene_start' | 'message' | 'reset';
 import type { AuthMethod, WebIdentity } from '../modules/accounts/verifiedIdentity.js';
 import type { MessageQuota } from '../modules/access/messageQuota.js';
 export type { AuthMethod, WebIdentity, MessageQuota };
-export type WebProfile = { user_id: string; display_name: string | null; profile_text?: string | null; language: string | null; language_confirmed_at: string | null; age_confirmed_at: string | null; terms_accepted_at: string | null; subscription_sku: string | null; subscription_until: string | null; entitlements: Record<string, unknown>; needs_language_selection: boolean; registered?:boolean; auth_methods?:AuthMethod[]; message_quota?:MessageQuota };
-export type WebChat = { chat_code: string; character_i: number; scene_mode: SceneMode | null; scene_session_id: string | null; turn_no: number; scene_turn_no: number; updated_at: string; origin?:'web'|'telegram'; last_message?:WebMessage|null; unread_count?:number; last_read_message_id?:string|null };
+export type AccountMergeNotice = { merge_id: string; previous_user_id: string; selected_chat_id: string | null };
+export type ContentView = { view_id: string; kind: 'photo' | 'video'; content_id: string };
+export type WebProfile = { user_id: string; display_name: string | null; profile_text?: string | null; language: string | null; language_confirmed_at: string | null; age_confirmed_at: string | null; terms_accepted_at: string | null; subscription_sku: string | null; subscription_until: string | null; entitlements: Record<string, unknown>; needs_language_selection: boolean; registered?:boolean; auth_methods?:AuthMethod[]; message_quota?:MessageQuota; pending_account_merge?:AccountMergeNotice|null };
+export type WebChat = { chat_code: string; character_i: number; scene_mode: SceneMode | null; scene_session_id: string | null; turn_no: number; scene_turn_no: number; updated_at: string; origin?:'web'|'telegram'; last_message?:WebMessage|null; unread_count?:number; last_read_message_id?:string|null; archived_by_merge?:boolean };
 export type WebChatSummary=WebChat & {last_message:WebMessage|null;unread_count:number;last_read_message_id:string|null};
 export type WebCharacter = { character_i: number; name: string; age: number | null; story_title: string | null; description: string; image_url: string | null; gallery_photo_url: string | null; gallery_photos?: string[]; menu_photo_url: string | null; scene_start_exposition_text: string | null; scene_start_greeting_text: string | null; fast_mode_scene_start_exposition_text: string | null; fast_mode_scene_start_greeting_text: string | null; modes: SceneMode[]; chat_code: string | null };
 export type WebOperation = { operation_id: string; event_id: string; status: string; action: WebAction; chat_code: string; client_message_id?:string; error_code?:string };
@@ -24,6 +26,8 @@ export class WebError extends Error {
 }
 export interface WebRepositoryContract {
   bootstrap(identity: WebIdentity): Promise<WebProfile>;
+  acknowledgeAccountMerge(userId: string, mergeId: string): Promise<void>;
+  recordContentView(userId: string, chatCode: string, view: ContentView): Promise<void>;
   resolveIdentity(authUserId: string, verifiedTelegramId?:string): Promise<string | null>;
   getMe(userId: string, identity?: WebIdentity): Promise<WebProfile>;
   updateMe(userId: string, patch: { display_name?: string; profile_text?: string; language?: string }, identity?: WebIdentity): Promise<WebProfile>;
