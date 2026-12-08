@@ -123,7 +123,7 @@ export class NowPaymentsProvider implements PaymentProvider {
     const priceCurrency = currency(input.currency).toLowerCase();
     if (priceCurrency === "xtr" || priceCurrency === "crd") throw new ProviderError("unsupported_price_currency", "definite_failure", 400);
     const fields = JSON.stringify({ price_currency: priceCurrency,
-      ...(input.purpose==='credit_topup' && priceCurrency==='usd'?{is_fixed_rate:true,is_fee_paid_by_user:false}:{}),
+      ...(input.purpose==='credit_topup' && priceCurrency==='usd'?{is_fixed_rate:false,is_fee_paid_by_user:false}:{}),
       order_id: orderId, order_description: input.description.slice(0, 500), ipn_callback_url: this.options.callbackUrl, success_url: this.options.successUrl, cancel_url: this.options.cancelUrl });
     // Decimal text is validated above and injected only as a JSON number; no floating conversion.
     const body = `{"price_amount":${amount},${fields.slice(1)}`;
