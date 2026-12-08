@@ -115,7 +115,7 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   const rows=await db`SELECT * FROM app_private.web_payment_attempts WHERE purchase_id=${id}`;
   return new Map(rows.map(row=>[row.external_payment_id,row]));
  };
- const movements=async(id:string)=>[...await db`SELECT reason,amount::int FROM app_private.credit_ledger WHERE purchase_id=${id} ORDER BY reason`];
+ const movements=async(id:string)=>[...await db`SELECT reason,amount::int FROM app_private.credit_ledger WHERE purchase_id=${id} ORDER BY reason,amount`];
  const purchaseStatus=(key:string,id:string)=>http('/web/commerce/purchases/'+id,key);
  const spend=(sku='credit_test_base',amount=70)=>({sku,client_message_id:randomUUID(),settlement:'credits',expected_price:{amount:String(amount),currency:'CRD'}});
  const owner=await setup(),guest=await setup(true);
@@ -419,6 +419,58 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   assert.deepEqual(await movements(id),[{reason:'topup',amount:1000}]);
   assert.equal((await ent(user.key)).data.credit_balance,1200);
  });
+ await t.test('NOWPayments top-ups apply exactly two percent to finished payments with decimal precision',async()=>{
+  const user=await setup();
+  for(const [payment_status,pay_amount,actually_paid,grant] of [
+   ['finished','10','10.01',true],
+   ['finished','10','10',true],
+   ['finished','10','9.90',true],
+   ['finished','10','9.80',true],
+   ['finished','10','9.799999',false],
+   ['finished','10','9.79',false],
+   ['finished','10','0',false],
+   ['partially_paid','10','9.99',false],
+   ['confirmed','10','10',false],
+   ['finished','0','10',false],
+   ['finished','10.000000000000000001','9.80000000000000000098',true],
+   ['finished','10.000000000000000001','9.80000000000000000097',false],
+  ] as const){
+   const facts=await openTopup(user.key,500),id=facts.order_id;
+   const quote=(await repo.getById(id))?.quote;
+   const event={...facts,payment_status,pay_amount,actually_paid,pay_currency:'usdt'};
+   const verified=provider.verifyNotification(JSON.stringify(event),signature(event));
+   const response=await ipn(event);
+   assert.equal(response.status,200,JSON.stringify(response));
+   assert.equal(response.data.status,grant?'fulfilled':'pending',JSON.stringify(event));
+   const order=await finance(id),attempt=(await attempts(id)).get(facts.payment_id);
+   assert.deepEqual((await repo.getById(id))?.quote,quote);
+   assert.deepEqual([order.external_payment_id,order.token_payment_id,order.token_status],
+    grant?[facts.payment_id,facts.payment_id,'fulfilled']:[null,null,'active']);
+   const expectedEvidence={...verified,status:grant?'paid':verified.status};
+   assert.deepEqual(attempt?.provider_data.observation,expectedEvidence);
+   assert.deepEqual(order.provider_data,grant?expectedEvidence:null);
+   assert.deepEqual(await movements(id),grant?[{reason:'bonus',amount:50},{reason:'topup',amount:500}]:[]);
+  }
+  assert.equal((await ent(user.key)).data.credit_balance,200+5*550);
+ });
+ await t.test('a known 2 percent underpayment credits once across concurrent IPNs and can be refunded',async()=>{
+  const user=await setup(),facts=await openTopup(user.key,500),id=facts.order_id;
+  const event={...facts,pay_amount:'10',actually_paid:'9.80'};
+  assert.equal((await ipn({...event,payment_status:'waiting',actually_paid:'0'})).data.status,'pending');
+  for(const result of await Promise.all([ipn(event),ipn(event),ipn(event)]))
+   assert.equal(result.data.status,'fulfilled',JSON.stringify(result));
+  assert.deepEqual(await movements(id),[{reason:'bonus',amount:50},{reason:'topup',amount:500}]);
+  assert.equal((await ent(user.key)).data.credit_balance,750);
+  const refund={...event,payment_status:'refunded'};
+  for(const result of await Promise.all([ipn(refund),ipn(refund)]))assert.equal(result.status,200);
+  assert.equal((await ipn(event)).data.status,'fulfilled');
+  const order=await finance(id);
+  assert.equal(order.credit_review,'reversed');assert.equal(order.provider_data.paid_amount,'9.8');
+  assert.equal((await attempts(id)).get(facts.payment_id)?.status,'refunded');
+  assert.deepEqual(await movements(id),[{reason:'bonus',amount:50},{reason:'reversal',amount:-500},
+   {reason:'reversal',amount:-50},{reason:'review',amount:0},{reason:'topup',amount:500}]);
+  assert.equal((await ent(user.key)).data.credit_balance,200);
+ });
  await t.test('an unpaid legacy ID can be replaced atomically, and a mismatched token leaves all evidence unchanged',async()=>{
   const user=await setup(),old=await openTopup(user.key),winner=secondAttempt(old),id=old.order_id;
   const waiting={...old,payment_status:'waiting',actually_paid:'0'};
@@ -528,8 +580,10 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   const subscription=await request(user.key,{sku:'credit_test_base',client_message_id:randomUUID(),settlement:'external',
    provider:'nowpayments',expected_price:{amount:'99',currency:'RUB'}});
   assert.equal(subscription.status,202,JSON.stringify(subscription));
-  const payment=await invoiceEvent(subscription.data.purchase_id);
+  const payment={...await invoiceEvent(subscription.data.purchase_id),pay_amount:'10',actually_paid:'10'};
   assert.equal((await ipn({...payment,payment_id:first.payment_id})).status,409);
+  assert.equal((await ipn({...payment,actually_paid:'9.8'})).data.status,'pending');
+  assert.equal((await finance(payment.order_id)).token_status,'active');
   assert.equal((await ipn(payment)).data.status,'fulfilled');
   assert.equal((await attempts(payment.order_id)).size,0);
   assert.equal((await ipn({...other,payment_id:payment.payment_id})).status,409);

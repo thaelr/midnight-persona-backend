@@ -39,13 +39,26 @@ function attemptStatus(previous:AttemptStatus|undefined,incoming:AttemptStatus):
  return incoming==='pending'&&previous?previous:incoming;
 }
 
-function receivedFullAmount(payment:ProviderPayment){
- return payment.pay_amount!=null&&payment.paid_amount!=null&&
-  compareDecimals(payment.pay_amount,'0')>0&&compareDecimals(payment.paid_amount,payment.pay_amount)>=0;
+function receivedFullAmount(payment:ProviderPayment,nowPaymentsTopup:boolean){
+ const {pay_amount:expected,paid_amount:received}=payment;
+ if(expected==null||received==null||compareDecimals(expected,'0')<=0)return false;
+ if(!nowPaymentsTopup)return compareDecimals(received,expected)>=0;
+ if(payment.raw_status!=='finished')return false;
+
+ const [expectedWhole,expectedFraction='']=normalizeDecimal(expected).split('.');
+ const [receivedWhole,receivedFraction='']=normalizeDecimal(received).split('.');
+ const scale=Math.max(expectedFraction.length,receivedFraction.length);
+ const expectedUnits=BigInt(expectedWhole!+expectedFraction.padEnd(scale,'0'));
+ const receivedUnits=BigInt(receivedWhole!+receivedFraction.padEnd(scale,'0'));
+ return receivedUnits*100n>=expectedUnits*98n;
 }
 
-function requireFullPayment(payment:ProviderPayment){
- if(payment.status==='paid'&&!receivedFullAmount(payment))throw new WebError(409,'insufficient_provider_payment');
+function confirmPaymentAmount(payment:ProviderPayment,nowPaymentsTopup:boolean):ProviderPayment{
+ const eligiblePartial=nowPaymentsTopup&&payment.status==='partial';
+ if(payment.status!=='paid'&&!eligiblePartial)return payment;
+ if(receivedFullAmount(payment,nowPaymentsTopup))return eligiblePartial?{...payment,status:'paid'}:payment;
+ if(payment.status==='paid')throw new WebError(409,'insufficient_provider_payment');
+ return payment;
 }
 
 function attemptEvidence(previous:PaymentAttempt|undefined,payment:ProviderPayment,status:AttemptStatus):AttemptEvidence{
@@ -299,7 +312,7 @@ export class WebCommerceRepository {
     /^[0-9]+(?:[.][0-9]+)?$/.test(proof.price_amount) && compareDecimals(proof.price_amount,p.quote.amount)===0;
   const observedStatus=proof?.status;
   const observed=bound&&observedStatus!==undefined&&observedStatus!=='review'&&(observedStatus!=='paid'||
-    (proof.raw_status==='finished'&&proof.pay_currency&&receivedFullAmount(proof)));
+    (proof.pay_currency&&receivedFullAmount(proof,true)));
   const status=observed?observedStatus:'pending';
   const evidence=observed?attemptEvidence(undefined,proof,status):{};
   await r(tx,`INSERT INTO app_private.web_payment_attempts
@@ -332,7 +345,6 @@ export class WebCommerceRepository {
  private async nowPaymentsAttempt(tx:DB,p:WebPurchase,payment:ProviderPayment,creditReview:string|null):Promise<WebPurchase>{
   const id=p.purchase_id,paymentId=payment.external_payment_id,invoiceId=p.external_invoice_id;
   if(!invoiceId)throw new WebError(409,'provider_binding_required');
-  if(payment.status==='review')throw new WebError(409,'provider_payment_proof_required');
   const settled=['paid','fulfillment_pending','fulfilled'].includes(p.status);
   if(!settled||p.external_payment_id===paymentId)await this.retainLegacyNowPaymentsAttempt(tx,p);
   const [row]=await r(tx,`SELECT purchase_id,external_invoice_id,invoice_verified_at,status,provider_data
@@ -342,7 +354,8 @@ export class WebCommerceRepository {
    throw new WebError(409,'provider_binding_conflict');
   if(payment.external_invoice_id===null ? !previous?.invoice_verified_at : payment.external_invoice_id!==invoiceId)
    throw new WebError(409,'provider_binding_conflict');
-  requireFullPayment(payment);
+  payment=confirmPaymentAmount(payment,true);
+  if(payment.status==='review')throw new WebError(409,'provider_payment_proof_required');
 
   const winner=settled?p.external_payment_id:null;
   if(settled&&!winner)throw new WebError(409,'payment_confirmation_conflict');
@@ -424,7 +437,7 @@ export class WebCommerceRepository {
     return asPurchase((await r(tx,'SELECT * FROM app_private.web_purchases WHERE purchase_id=$1::uuid',[id]))[0]!);
    }
    if(quote.kind==='credit_topup' && p.credit_review)return asPurchase(p);
-   requireFullPayment(payment);
+   payment=confirmPaymentAmount(payment,p.provider==='nowpayments'&&quote.kind==='credit_topup');
    await r(tx,"UPDATE app_private.web_purchases SET external_payment_id=$2,external_invoice_id=COALESCE(external_invoice_id,$3),external_kind=COALESCE(external_kind,CASE WHEN $3::text IS NULL THEN 'payment' ELSE 'invoice' END),provider_data=CASE WHEN $5 AND $6<>'paid' THEN provider_data ELSE $4::text::jsonb END,updated_at=clock_timestamp() WHERE purchase_id=$1::uuid",[id,payment.external_payment_id,payment.external_invoice_id,JSON.stringify(payment),p.provider_data?.status==='paid' && (requiresPurchaseReview(p.error_code)||payment.status!=='refunded'),payment.status]);
    await r(tx,"UPDATE public.interaction_tokens SET external_payment_id=$2 WHERE token=$1 AND (external_payment_id IS NULL OR external_payment_id=$2)",[p.payment_token,payment.external_payment_id]);
    if(payment.status==='paid'){
