@@ -4,11 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sql } from '../../db.js';
 import { config } from '../../config.js';
 import { MediaCatalogRepository } from '../media/catalogRepository.js';
-import { hydratePhotoEvents } from '../media/webMediaRepository.js';
+import { historyPanelMedia, hydratePhotoEvents } from '../media/webMediaRepository.js';
 import { iso, WEB_HISTORY_CTE, WEB_OWNED_HISTORY_CTE, decodeHistoryCursor, encodeHistoryCursor, mapHistoryMessage } from '../../web/history.js';
 import type { WebDeliveryStore } from '../../web/delivery.js';
 import {eventSchema,quickRepliesSchema,parseStored} from '../../web/contracts.js';
-import type {WebQuickReplies} from '../../web/types.js';
+import type {WebPanelMedia, WebQuickReplies} from '../../web/types.js';
 import { WebError, type WebRepositoryContract, type WebIdentity, type WebProfile, type WebChat, type WebChatSummary, type WebCharacter, type WebAction, type SceneMode, type WebOperation, type WebMessage, type WebEvent, type WebDeliveryEvent } from '../../web/types.js';
 
 type DB = Pick<typeof sql, 'unsafe'>;
@@ -118,15 +118,30 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    return this.insertOperation(tx,userId,c,action,clientId,mode,text,identity);
   });
  }
- async history(userId:string,code:string,before?:string,limit=50):Promise<{messages:WebMessage[];scene_session_id:string|null;next_before:string|null;event_cursor:string;quick_replies:WebQuickReplies|null}>{
+ async history(userId:string,code:string,before?:string,limit=50):Promise<{messages:WebMessage[];panel_media:WebPanelMedia[];scene_session_id:string|null;next_before:string|null;event_cursor:string;quick_replies:WebQuickReplies|null}>{
   return this.query.begin('isolation level repeatable read read only',async tx=>{
    const c=await this.owned(tx,userId,code),cursor=decodeHistoryCursor(before),size=Math.min(100,Math.max(1,limit));
    const result=await rows(tx,WEB_OWNED_HISTORY_CTE+` SELECT *,created_at::text AS created_text FROM history
     WHERE ($3::text::timestamptz IS NULL OR (created_at,id)<($3::text::timestamptz,$4::text))
     ORDER BY created_at DESC,id DESC LIMIT $5`,[c.chat_id,c.scene_session_id,cursor?.[0]??null,cursor?.[1]??null,size+1]);
-   const selected=result.slice(0,size),last=selected.at(-1),catalog=new MediaCatalogRepository(tx as unknown as typeof sql);
-   const media=await catalog.loadPhotosByUuid(selected.filter(row=>row.media_kind==='photo'&&row.media_id).map(row=>String(row.media_id)));
-   const messages=selected.reverse().map(row=>{const message=mapHistoryMessage(row);if(message.media_kind==='photo'&&message.media_id)message.photo_url=catalog.resolveWebPhotoUrl(message.media_id,media.get(message.media_id)?.photo_url??null,row.source,row.action_kind);return message;});
+   const selected=result.slice(0,size),last=selected.at(-1);
+   const photoRows=selected.filter(row=>row.media_kind==='photo'&&row.media_id);
+   const panelEligible=(row:Row)=>row.source==='web'&&!['scene_start','fast_scene_skip'].includes(row.action_kind);
+   const replies=selected.filter(row=>row.role==='assistant'&&!row.media_kind&&row.id.startsWith('t:')).map(row=>String(row.id));
+   const query=tx as unknown as typeof sql;
+   const panel_media=await historyPanelMedia(query,userId,{chat_id:c.chat_id,character_i:Number(c.character_i),scene_session_id:c.scene_session_id},
+    replies,photoRows.filter(panelEligible).map(row=>String(row.media_id)));
+   const panelByPhoto=new Map(panel_media.map(row=>[row.media_id,row]));
+   const catalog=new MediaCatalogRepository(query);
+   const media=await catalog.loadPhotosByUuid(photoRows.filter(row=>!panelEligible(row)||!panelByPhoto.has(row.media_id)).map(row=>String(row.media_id)));
+   const messages=selected.reverse().map(row=>{
+    const message=mapHistoryMessage(row);
+    if(message.media_kind!=='photo'||!message.media_id)return message;
+    const panel=panelEligible(row)?panelByPhoto.get(message.media_id):undefined;
+    return {...message,panel_id:panel?.panel_id??null,
+     photo_url:panel?(panel.unlocked?panel.photo_url:null)
+      :catalog.resolveWebPhotoUrl(message.media_id,media.get(message.media_id)?.photo_url??null,row.source,row.action_kind)};
+   });
    const [snapshot]=await rows(tx,`SELECT (SELECT value::text FROM app_private.web_event_counters WHERE chat_id=$1) AS value,
     CASE WHEN q.data IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.chat_messages m WHERE m.chat_id=$1
       AND m.scene_session_id=$2 AND m.sender_type='user' AND m.direction='inbound'
@@ -139,7 +154,7 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
    // A chat can exist before its scene starts; the counter still belongs to the
    // same read snapshot even when there is no quick-reply scene row yet.
    const counter=snapshot??(await rows(tx,'SELECT value::text FROM app_private.web_event_counters WHERE chat_id=$1',[c.chat_id]))[0];
-   return {messages,scene_session_id:c.scene_session_id,next_before:result.length>size&&last?encodeHistoryCursor(last):null,event_cursor:counter?.value??'0',quick_replies:quick};
+   return {messages,panel_media,scene_session_id:c.scene_session_id,next_before:result.length>size&&last?encodeHistoryCursor(last):null,event_cursor:counter?.value??'0',quick_replies:quick};
   });
  }
  async events(userId:string,code:string,after='0',limit=100,operationIds:string[]=[]):Promise<{events:WebEvent[];cursor:string;operations:WebOperation[]}>{
@@ -163,11 +178,14 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
  }
  async continuation(userId:string,code:string){
   const c=await this.owned(this.query,userId,code);const activity=(await rows(this.query,`SELECT last_web_at,last_telegram_at,(last_telegram_at IS NOT NULL AND (last_web_at IS NULL OR last_telegram_at>last_web_at)) AS telegram_is_newer FROM app_private.web_activity WHERE chat_id=$1`,[c.chat_id]))[0];
-  const h=(await this.history(userId,code,undefined,100)).messages;
+  const {messages:h,panel_media}=await this.history(userId,code,undefined,100);
   const selected=new Set([...h.filter(x=>x.role==='user').slice(-2),...h.filter(x=>x.role==='assistant').slice(-2)].map(x=>x.id));
   const telegramLatest=activity?.last_telegram_at??h.filter(x=>x.source==='telegram').at(-1)?.created_at;
   const offered=activity?.last_telegram_at?activity.telegram_is_newer:!!telegramLatest&&(!activity?.last_web_at||new Date(telegramLatest).getTime()>new Date(activity.last_web_at).getTime());
-  return {offered,separator:'---',messages:offered?h.filter(x=>selected.has(x.id)):[],chat:publicChat(c)};
+  const messages=offered?h.filter(x=>selected.has(x.id)):[];
+  const panels=new Set(messages.map(message=>message.panel_id).filter(Boolean));
+  const anchors=new Set(messages.map(message=>message.id));
+  return {offered,separator:'---',messages,panel_media:panel_media.filter(row=>panels.has(row.panel_id)||anchors.has(row.anchor_message_id)),chat:publicChat(c)};
  }
  async claimNext(input:{leaseToken:string;leaseMs:number;maxAttempts:number;now:Date}){
   return this.query.begin(async tx=>{

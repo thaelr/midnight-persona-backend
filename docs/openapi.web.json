@@ -5503,6 +5503,10 @@
             "type": "string",
             "format": "uuid"
           },
+          "panel_id": {
+            "type": ["string", "null"],
+            "description": "Photo panel associated with this history message. Null identifies an independent photo."
+          },
           "photo_url": {
             "type": [
               "string",
@@ -5735,6 +5739,13 @@
               "$ref": "#/components/schemas/Message"
             }
           },
+          "panel_media": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GalleryPhoto"
+            },
+            "description": "Photo panels touched by the page, including their original photo and other members outside the page. Access and the event cursor come from the same snapshot."
+          },
           "next_before": {
             "type": [
               "string",
@@ -5808,6 +5819,13 @@
             "items": {
               "$ref": "#/components/schemas/Message"
             }
+          },
+          "panel_media": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GalleryPhoto"
+            },
+            "description": "Photo panels touched by the continuation messages."
           },
           "chat": {
             "$ref": "#/components/schemas/Chat"
@@ -6955,132 +6973,135 @@
         ],
         "additionalProperties": false
       },
+      "GalleryPhoto": {
+      "oneOf": [
+        {
+          "$ref": "#/components/schemas/MediaAccess"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "media_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "media_kind": {
+              "const": "photo",
+              "type": "string"
+            },
+            "unlocked": {
+              "const": false,
+              "type": "boolean"
+            },
+            "sku": {
+              "type": "string"
+            },
+            "scene_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "conditions": {
+              "type": "object",
+              "properties": {
+                "price": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Money"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "price_required": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "price",
+                "price_required"
+              ],
+              "additionalProperties": false
+            },
+            "animation_available": {
+              "type": "boolean"
+            },
+            "video_access": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "full",
+                "video_pass",
+                null
+              ]
+            },
+            "created_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            },
+            "video_delivery_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "video_delivery_status": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "sending",
+                "failed",
+                "uncertain",
+                "delivered"
+              ]
+            },
+            "ready_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            },
+            "panel_media_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "panel_id": {
+              "type": "string",
+              "description": "Stable ID of this photo panel in the owned chat and scene."
+            },
+            "anchor_message_id": {
+              "type": "string",
+              "description": "Dialogue message id from the first persisted offer of this panel, scoped to its chat and scene."
+            }
+          },
+          "required": [
+            "media_id",
+            "media_kind",
+            "unlocked",
+            "sku",
+            "scene_session_id",
+            "conditions"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
       "Gallery": {
         "type": "object",
         "properties": {
           "media": {
             "type": "array",
             "items": {
-              "oneOf": [
-                {
-                  "$ref": "#/components/schemas/MediaAccess"
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "media_id": {
-                      "type": "string",
-                      "format": "uuid"
-                    },
-                    "media_kind": {
-                      "const": "photo",
-                      "type": "string"
-                    },
-                    "unlocked": {
-                      "const": false,
-                      "type": "boolean"
-                    },
-                    "sku": {
-                      "type": "string"
-                    },
-                    "scene_session_id": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "conditions": {
-                      "type": "object",
-                      "properties": {
-                        "price": {
-                          "anyOf": [
-                            {
-                              "$ref": "#/components/schemas/Money"
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        },
-                        "price_required": {
-                          "type": [
-                            "number",
-                            "null"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "price",
-                        "price_required"
-                      ],
-                      "additionalProperties": false
-                    },
-                    "animation_available": {
-                      "type": "boolean"
-                    },
-                    "video_access": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "enum": [
-                        "full",
-                        "video_pass",
-                        null
-                      ]
-                    },
-                    "created_at": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "format": "date-time"
-                    },
-                    "video_delivery_id": {
-                      "type": "string",
-                      "format": "uuid"
-                    },
-                    "video_delivery_status": {
-                      "type": "string",
-                      "enum": [
-                        "queued",
-                        "sending",
-                        "failed",
-                        "uncertain",
-                        "delivered"
-                      ]
-                    },
-                    "ready_at": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "format": "date-time"
-                    },
-                    "panel_media_id": {
-                      "type": "string",
-                      "format": "uuid"
-                    },
-                    "panel_id": {
-                      "type": "string",
-                      "description": "Stable ID of this photo panel in the owned chat and scene."
-                    },
-                    "anchor_message_id": {
-                      "type": "string",
-                      "description": "Dialogue message id from the first persisted offer of this panel, scoped to its chat and scene."
-                    }
-                  },
-                  "required": [
-                    "media_id",
-                    "media_kind",
-                    "unlocked",
-                    "sku",
-                    "scene_session_id",
-                    "conditions"
-                  ],
-                  "additionalProperties": false
-                }
-              ]
+              "$ref": "#/components/schemas/GalleryPhoto"
             }
           },
           "video_deliveries": {

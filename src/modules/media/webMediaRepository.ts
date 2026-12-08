@@ -1,5 +1,5 @@
 import { sql, queryRows as r, toIsoTimestamp as iso } from '../../db.js';
-import { WebError, type WebEvent } from '../../web/types.js';
+import { WebError, type WebEvent, type WebPanelMedia } from '../../web/types.js';
 import type {WebCommerceContext,WebCommerceQuote,WebMediaOffer} from '../../web/commerceTypes.js';
 import {loadWebCommerceContext} from '../chats/webCommerceContext.js';
 import {MediaCatalogRepository} from './catalogRepository.js';
@@ -7,6 +7,8 @@ import type {WebVideoAccess} from './webVideoAccess.js';
 import {photoEvents} from '../access/webEntitlements.js';
 type Row=Record<string,any>;
 type PhotoEventQuery=Pick<typeof sql,'unsafe'>;
+type OwnedPhoto={media_id:string;media_kind:'photo';unlocked:true;scene_session_id:string|null;created_at:string|null;photo_url:string|null;
+ panel_id?:never;panel_media_id?:never;anchor_message_id?:never};
 
 // The first saved photo owns the panel's dialogue turn, including after regeneration.
 const panelColumns=`o.panel_id::text,
@@ -88,40 +90,74 @@ export async function getOffers(query:typeof sql,userId:string,code:string,media
   return result.map(row=>({...context,...row,chat_id:Number(row.chat_id),turn_no:Number(row.turn_no),scene_turn_no:row.scene_turn_no==null?null:Number(row.scene_turn_no),panel_id:Number(row.panel_id),media_kind:'photo'}) as WebMediaOffer);
  }
 
+function panelPhoto(offer:Row,grant?:{created_at:string|null;photo_url:string|null}):WebPanelMedia {
+ return {panel_id:offer.panel_id,panel_media_id:offer.panel_media_id,anchor_message_id:offer.anchor_message_id,
+  scene_session_id:offer.scene_session_id,media_id:offer.media_id,media_kind:'photo',
+  ...(grant?{unlocked:true,...grant}:{unlocked:false,created_at:iso(offer.created_at),sku:offer.sku,conditions:offer.conditions})};
+}
+
+async function galleryPhotos(query:typeof sql,userId:string,c:{chat_id:string|number;character_i:number;scene_session_id:string|null},
+  panelOffers:Row[],onlyPanels=false){
+ const mediaIds=onlyPanels?panelOffers.map(offer=>offer.media_id):null;
+ const owned=await r(query,`WITH openings AS (
+  SELECT m.payload_json->>'uuid' AS media_id,m.created_at,m.chat_id,m.scene_session_id,m.source,m.payload_json->>'action_kind' AS action_kind,
+   COALESCE(m.payload_json->>'action_kind','') IN ('scene_start','fast_scene_skip') AS is_start,
+   row_number() OVER (PARTITION BY m.payload_json->>'uuid' ORDER BY m.created_at,m.id) AS ordinal
+  FROM public.chat_messages m JOIN public.chat_state s USING(chat_id)
+  JOIN public.media_catalog mc ON mc.uuid=m.payload_json->>'uuid' AND mc.character_i=$2
+  WHERE s.user_id=$1 AND m.event_type=ANY($3::text[])
+    AND ($5::text[] IS NULL OR mc.uuid=ANY($5::text[]))
+ ) SELECT DISTINCT ON (media_id,chat_id,scene_session_id,source,is_start) media_id,created_at::text,chat_id,scene_session_id,source,action_kind,is_start,ordinal=1 AS first_owned
+   FROM openings WHERE ordinal=1 OR (chat_id=$4 AND source='web' AND NOT is_start)
+   ORDER BY media_id,chat_id,scene_session_id,source,is_start,ordinal`,[userId,c.character_i,photoEvents,c.chat_id,mediaIds]);
+ const catalog=new MediaCatalogRepository(query);
+ const mediaById=await catalog.loadPhotosByUuid(owned.map(item=>String(item.media_id)));
+ const key=(row:Row)=>JSON.stringify([row.scene_session_id,row.media_id]);
+ const bySceneAndPhoto=new Map(panelOffers.map(row=>[key(row),row]));
+ const represented=new Set<string>();
+ const unlocked=owned.flatMap<WebPanelMedia|OwnedPhoto>(item=>{
+  const id=key(item);
+  const panel=item.source==='web'&&!item.is_start&&String(item.chat_id)===String(c.chat_id)?bySceneAndPhoto.get(id):undefined;
+  if(!panel&&(onlyPanels||!item.first_owned))return [];
+  const grant={created_at:iso(item.created_at),
+   photo_url:catalog.resolveWebPhotoUrl(item.media_id,mediaById.get(item.media_id)?.photo_url??null,item.source,item.action_kind)};
+  if(panel){represented.add(id);return [panelPhoto(panel,grant)];}
+  return [{media_id:item.media_id,media_kind:'photo',unlocked:true,scene_session_id:item.scene_session_id,...grant}];
+ });
+ const ownedIds=new Set(owned.map(item=>item.media_id));
+ const offers=panelOffers.filter(row=>row.scene_session_id===c.scene_session_id&&!represented.has(key(row)));
+ const current=offers.map(offer=>panelPhoto(offer,ownedIds.has(offer.media_id)
+  ?{created_at:iso(offer.created_at),photo_url:mediaById.get(offer.media_id)?.photo_url??null}:undefined));
+ return [...unlocked,...current];
+}
+
+export async function historyPanelMedia(query:typeof sql,userId:string,c:{chat_id:string|number;character_i:number;scene_session_id:string|null},
+  replies:string[],photos:string[]):Promise<WebPanelMedia[]>{
+ if(!c.scene_session_id||(!replies.length&&!photos.length))return [];
+ const offers=await r(query,`WITH candidates AS (
+  SELECT DISTINCT panel_id FROM app_private.web_media_offers
+  WHERE user_id=$1 AND chat_id=$2 AND scene_session_id=$3
+   AND ('t:'||turn_no=ANY($4::text[]) OR media_id::text=ANY($5::text[]))
+ ), members AS (
+  SELECT o.media_id::text,o.sku,o.scene_session_id,o.created_at::text,o.conditions,${panelColumns}
+  FROM app_private.web_media_offers o JOIN candidates USING(panel_id)
+  WHERE o.user_id=$1 AND o.chat_id=$2 AND o.scene_session_id=$3 WINDOW panel AS (${panelWindow})
+ ), matched AS (
+  SELECT DISTINCT panel_id FROM members WHERE anchor_message_id=ANY($4::text[]) OR media_id=ANY($5::text[])
+ )
+ SELECT members.* FROM members JOIN matched USING(panel_id) ORDER BY created_at,media_id`,
+ [userId,c.chat_id,c.scene_session_id,replies,photos]);
+ if(!offers.length)return [];
+ return (await galleryPhotos(query,userId,c,offers,true)).filter((row):row is WebPanelMedia=>'panel_id' in row);
+}
+
 export async function gallery(query:typeof sql,videos:WebVideoAccess,userId:string,code:string){
-  const c=await loadWebCommerceContext(query,userId,code);
-  const owned=await r(query,`WITH openings AS (
-   SELECT m.payload_json->>'uuid' AS media_id,m.created_at,m.chat_id,m.scene_session_id,m.source,m.payload_json->>'action_kind' AS action_kind,
-    COALESCE(m.payload_json->>'action_kind','') IN ('scene_start','fast_scene_skip') AS is_start,
-    row_number() OVER (PARTITION BY m.payload_json->>'uuid' ORDER BY m.created_at,m.id) AS ordinal
-   FROM public.chat_messages m JOIN public.chat_state s USING(chat_id)
-   JOIN public.media_catalog mc ON mc.uuid=m.payload_json->>'uuid' AND mc.character_i=$2
-   WHERE s.user_id=$1 AND m.event_type=ANY($3::text[])
-  ) SELECT DISTINCT ON (media_id,chat_id,scene_session_id,source,is_start) media_id,created_at::text,chat_id,scene_session_id,source,action_kind,is_start,ordinal=1 AS first_owned
-    FROM openings WHERE ordinal=1 OR (chat_id=$4 AND source='web' AND NOT is_start)
-    ORDER BY media_id,chat_id,scene_session_id,source,is_start,ordinal`,[userId,c.character_i,photoEvents,c.chat_id]);
-  const catalog=new MediaCatalogRepository(query);
-  const mediaById=await catalog.loadPhotosByUuid(owned.map(item=>String(item.media_id)));
-  const panelOffers=await r(query,`SELECT o.media_id::text,o.sku,o.scene_session_id,o.created_at::text,o.conditions,${panelColumns}
-   FROM app_private.web_media_offers o WHERE o.user_id=$1 AND o.chat_id=$2
-   WINDOW panel AS (${panelWindow}) ORDER BY o.created_at,o.media_id`,[userId,c.chat_id]);
-  const bySceneAndPhoto=new Map(panelOffers.map(row=>[JSON.stringify([row.scene_session_id,row.media_id]),row]));
-  const represented=new Set<string>();
-  const unlocked=owned.flatMap(item=>{
-   const key=JSON.stringify([item.scene_session_id,item.media_id]);
-   const panel=item.source==='web'&&!item.is_start&&String(item.chat_id)===String(c.chat_id)?bySceneAndPhoto.get(key):undefined;
-   if(!panel&&!item.first_owned)return [];
-   if(panel)represented.add(key);
-   return [{media_id:item.media_id,...(panel?{panel_id:panel.panel_id,panel_media_id:panel.panel_media_id,anchor_message_id:panel.anchor_message_id}:{}),media_kind:'photo',unlocked:true,created_at:iso(item.created_at),scene_session_id:item.scene_session_id,photo_url:catalog.resolveWebPhotoUrl(item.media_id,mediaById.get(item.media_id)?.photo_url??null,item.source,item.action_kind)}];
-  });
-  const offers=panelOffers.filter(row=>row.scene_session_id===c.scene_session_id&&!represented.has(JSON.stringify([row.scene_session_id,row.media_id])));
-  const ownedIds=new Set(owned.map(item=>item.media_id));
-  // In-flight deliveries must survive leaving a scene and closing the browser.
-  // Reading their IDs does not claim or re-send them; the existing access route
-  // performs that operation with the original delivery's claim token.
-  const deliveries=await r(query,"SELECT * FROM app_private.video_deliveries WHERE user_id=$1 AND chat_id=$2 AND source='web' AND (requested_photo_uuid IS NOT NULL OR status<>'delivered') ORDER BY created_at,delivery_id",[userId,c.chat_id]);
-  const current=offers.map(item=>({panel_id:item.panel_id,panel_media_id:item.panel_media_id,anchor_message_id:item.anchor_message_id,
-   scene_session_id:item.scene_session_id,created_at:iso(item.created_at),media_id:String(item.media_id),media_kind:'photo',
-   ...(ownedIds.has(item.media_id)?{unlocked:true,photo_url:mediaById.get(item.media_id)?.photo_url??null}:{unlocked:false,sku:item.sku,conditions:item.conditions})}));
-  return {media:[...unlocked,...current],video_deliveries:deliveries.map(row=>videos.publicDelivery(row))};
- }
+ const c=await loadWebCommerceContext(query,userId,code);
+ const offers=await r(query,`SELECT o.media_id::text,o.sku,o.scene_session_id,o.created_at::text,o.conditions,${panelColumns}
+  FROM app_private.web_media_offers o WHERE o.user_id=$1 AND o.chat_id=$2
+  WINDOW panel AS (${panelWindow}) ORDER BY o.created_at,o.media_id`,[userId,c.chat_id]);
+ const media=await galleryPhotos(query,userId,c,offers);
+ // In-flight deliveries survive leaving a scene and closing the browser.
+ const deliveries=await r(query,"SELECT * FROM app_private.video_deliveries WHERE user_id=$1 AND chat_id=$2 AND source='web' AND (requested_photo_uuid IS NOT NULL OR status<>'delivered') ORDER BY created_at,delivery_id",[userId,c.chat_id]);
+ return {media,video_deliveries:deliveries.map(row=>videos.publicDelivery(row))};
+}

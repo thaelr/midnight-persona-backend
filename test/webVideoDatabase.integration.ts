@@ -802,6 +802,63 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   await paid(p.purchase_id);const [two]=await db`SELECT subscription_until FROM public.users WHERE user_id=${o.userId}`;assert.deepEqual(two!.subscription_until,one!.subscription_until);
   const m=await media(o);assert.equal((await service.videoAvailability(o.userId,o.code,m.id)).full_active,true);
  });
+ await t.test('history hydrates only the panels touched by a page, with original anchors and authorized photos',async()=>{
+  const o=await owner();
+  const [root,child,locked,telegram,skip,start]=await (async()=>{
+   const photos=[];
+   for(let i=0;i<6;i++)photos.push(await media(o,false));
+   return photos as [Awaited<ReturnType<typeof media>>,Awaited<ReturnType<typeof media>>,Awaited<ReturnType<typeof media>>,
+    Awaited<ReturnType<typeof media>>,Awaited<ReturnType<typeof media>>,Awaited<ReturnType<typeof media>>];
+  })();
+  const time='2026-10-03T12:00:00Z';
+  await db`UPDATE app_private.web_media_offers SET turn_no=4,created_at=${time}::timestamptz WHERE media_id=${root.id}`;
+  await db`UPDATE app_private.web_media_offers SET panel_id=${root.panel},turn_no=11,created_at=${time}::timestamptz+interval '1 second'
+   WHERE media_id IN (${child.id},${locked.id})`;
+  const photo=async(mediaId:string,panel:number,turn:number,source:'web'|'telegram',action_kind:string,seconds:number)=>{
+   await db`INSERT INTO public.chat_messages(chat_id,scene_session_id,turn_no,seq_in_turn,sender_type,direction,source,message_type,event_type,payload_json,created_at)
+    VALUES(${o.chatId},${o.scene},${turn},1,'assistant','outbound',${source},'photo',
+    ${action_kind==='scene_start'?'media.photo.viewed.nav':'media.photo.unlocked.free'},
+    ${db.json({uuid:mediaId,panel_message_id:panel,action_kind})},${time}::timestamptz+${seconds}*interval '1 second')`;
+  };
+  const reply=async(turn:number,text:string,seconds:number)=>db`INSERT INTO public.chat_messages
+   (chat_id,scene_session_id,turn_no,seq_in_turn,sender_type,direction,source,message_text,created_at)
+   VALUES(${o.chatId},${o.scene},${turn},2,'assistant','outbound','web',${text},${time}::timestamptz+${seconds}*interval '1 second')`;
+  await reply(4,'The original panel anchor',2);
+  await photo(root.id,root.panel,4,'web','photo_request',3);
+  await photo(start.id,start.panel,5,'web','scene_start',4);
+  await photo(skip.id,skip.panel,6,'web','fast_scene_skip',5);
+  await photo(telegram.id,telegram.panel,7,'telegram','photo_request',6);
+  await reply(11,'A subsequent reply',7);
+  await photo(child.id,root.panel,11,'web','photo_request',8);
+  const full=await service.gallery(o.userId,o.code);
+  const matches=(rows:Awaited<ReturnType<typeof accounts.history>>['panel_media'])=>{
+   assert.equal(rows.length,3);
+   assert.deepEqual(new Set(rows.map(row=>row.media_id)),new Set([root.id,child.id,locked.id]));
+   for(const row of rows){
+    assert.equal(row.panel_id,String(root.panel));assert.equal(row.panel_media_id,root.id);assert.equal(row.anchor_message_id,'t:4');
+    assert.equal(row.scene_session_id,o.scene);
+    const inGallery=full.media.find(m=>m.media_id===row.media_id&&m.panel_id===row.panel_id);
+    assert.equal(row.unlocked,inGallery?.unlocked);
+    if(row.media_id===locked.id){assert.equal(row.unlocked,false);assert.ok(!('photo_url' in row));}
+    else assert.ok(row.unlocked&&row.photo_url?.includes(row.media_id));
+   }
+  };
+  let page=await accounts.history(o.userId,o.code,undefined,1);
+  assertWebContract('History',page);
+  assert.equal(page.messages[0]?.media_id,child.id);assert.equal(page.messages[0]?.panel_id,String(root.panel));matches(page.panel_media);
+  for(const expected of ['t:11',telegram.id,skip.id,start.id,root.id,'t:4']){
+   assert.ok(page.next_before);
+   page=await accounts.history(o.userId,o.code,page.next_before,1);
+   const message=page.messages[0]!;
+   assert.equal(message.media_id??message.id,expected);
+   if(expected==='t:4'||expected===root.id)matches(page.panel_media);
+   else{
+    assert.deepEqual(page.panel_media,[]);
+    if(message.media_kind==='photo')assert.equal(message.panel_id,null);
+   }
+  }
+  assert.equal(page.next_before,null);
+ });
  await t.test('mixed text, delivered photo and video history paginates without gaps at PostgreSQL microsecond precision',async()=>{
   const o=await owner(),m=await media(o),p=await buy(o,'test_video_unlock',{media_id:m.id});await paid(p.purchase_id);
   const stored=await repo.getById(p.purchase_id),delivery=String(stored!.quote.payload!.video_delivery_id);
