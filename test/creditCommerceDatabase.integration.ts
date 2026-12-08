@@ -30,9 +30,16 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
  const secret='synthetic-credit-contract';
  let creates=0;
  let lastCheckout:Record<string,unknown>={};
+ const statusResponses=new Map<string,Record<string,unknown>>();
+ const statusChecks:string[]=[];
  const provider=new NowPaymentsProvider({apiKey:'fixture',ipnSecret:secret,callbackUrl:'https://fixture.invalid/ipn',
-  successUrl:'https://fixture.invalid/ok',cancelUrl:'https://fixture.invalid/cancel',fetchImpl:async(_url,init)=>{
-   if(!init?.body)throw new Error('Fixture lookup unavailable');
+  successUrl:'https://fixture.invalid/ok',cancelUrl:'https://fixture.invalid/cancel',fetchImpl:async(url,init)=>{
+   if(!init?.body){
+    const id=new URL(String(url)).pathname.split('/').at(-1)!;
+    statusChecks.push(id);
+    const response=statusResponses.get(id);
+    return response?Response.json(response):new Response(null,{status:404});
+   }
    const request=JSON.parse(String(init.body));lastCheckout=request;creates++;
    return Response.json({...request,id:String(randomInt(100000000,999999999)),invoice_url:'https://nowpayments.io/payment/fixture'});
   }});
@@ -87,7 +94,29 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   return {invoice_id:p.external_invoice_id,payment_id:String(randomInt(1000000000,1999999999)),order_id:order,
    payment_status:'finished',price_amount:p.quote.amount,price_currency:p.quote.currency.toLowerCase(),pay_amount:'0.10',actually_paid:'0.10',pay_currency:'btc'};
  };
- const ipn=(body:Awaited<ReturnType<typeof invoiceEvent>>)=>http('/web/commerce/nowpayments/ipn','',body,createHmac('sha512',secret).update(canonicalNowPaymentsJson(body)).digest('hex'));
+ type InvoiceEvent=Omit<Awaited<ReturnType<typeof invoiceEvent>>,'invoice_id'>&{invoice_id?:string|null};
+ const signature=(body:InvoiceEvent)=>createHmac('sha512',secret).update(canonicalNowPaymentsJson(body)).digest('hex');
+ const ipn=(body:InvoiceEvent)=>http('/web/commerce/nowpayments/ipn','',body,signature(body));
+ const openTopup=async(key:string,credits=100)=>{
+  const created=await request(key,topup(credits));
+  assert.equal(created.status,202,JSON.stringify(created));assert.equal(created.data.status,'pending');
+  return invoiceEvent(created.data.purchase_id);
+ };
+ const secondAttempt=(first:InvoiceEvent)=>({...first,payment_id:String(randomInt(2_000_000_000,9_999_999_999))});
+ const finance=async(id:string)=>{
+  const [order]=await db`SELECT p.status,p.external_payment_id,p.provider_data,p.credit_review,p.error_code,
+   t.status AS token_status,t.external_payment_id AS token_payment_id,t.paid_at
+   FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token
+   WHERE p.purchase_id=${id}`;
+  assert.ok(order);
+  return order;
+ };
+ const attempts=async(id:string)=>{
+  const rows=await db`SELECT * FROM app_private.web_payment_attempts WHERE purchase_id=${id}`;
+  return new Map(rows.map(row=>[row.external_payment_id,row]));
+ };
+ const movements=async(id:string)=>[...await db`SELECT reason,amount::int FROM app_private.credit_ledger WHERE purchase_id=${id} ORDER BY reason`];
+ const purchaseStatus=(key:string,id:string)=>http('/web/commerce/purchases/'+id,key);
  const spend=(sku='credit_test_base',amount=70)=>({sku,client_message_id:randomUUID(),settlement:'credits',expected_price:{amount:String(amount),currency:'CRD'}});
  const owner=await setup(),guest=await setup(true);
  await t.test('C03 registration rewards require an owned verified email, Google or Telegram identity',async(t)=>{
@@ -177,33 +206,33 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
    assert.deepEqual((await rows(existing.user)).map(row=>row.amount),[original]);
   }finally{settings.enabled=true;settings.registrationReward=original;}
  });
- await t.test('new hosted top-ups freeze USDT amounts and grant bonuses only for packages',async()=>{
+ await t.test('new hosted top-ups freeze USD amounts and grant bonuses only for packages',async()=>{
   const user=await setup();
   let balance=200;
   for(const [mode,amount,credits,bonus] of [['package','4.99',500,50],['custom','5.00',500,0]] as const){
    const body={sku:'credit_topup',client_message_id:randomUUID(),settlement:'external',provider:'nowpayments',
-    topup_mode:mode,expected_price:{amount,currency:'USDT'},expected_bonus_credits:bonus,
-    ...(mode==='package'?{topup_credits:credits}:{topup_payment:{amount,currency:'USDT'}})};
+    topup_mode:mode,expected_price:{amount,currency:'USD'},expected_bonus_credits:bonus,
+    ...(mode==='package'?{topup_credits:credits}:{topup_payment:{amount,currency:'USD'}})};
    const result=await request(user.key,body);
    assert.equal(result.status,202,JSON.stringify(result.data));
    assert.equal(result.data.status,'pending');
    assert.deepEqual({currency:lastCheckout.price_currency,amount:Number(lastCheckout.price_amount),fixed:lastCheckout.is_fixed_rate,fee:lastCheckout.is_fee_paid_by_user},
-    {currency:'usdt',amount:Number(amount),fixed:true,fee:false});
+    {currency:'usd',amount:Number(amount),fixed:false,fee:false});
    const [stored]=await db`SELECT t.token,t.amount,t.currency,t.payload_json->>'amount_unit' AS token_unit,
     p.quote->>'amount' AS quoted,p.quote#>>'{payload,amount_unit}' AS quote_unit,p.quote->>'currency' AS quoted_currency
     FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token
     WHERE p.purchase_id=${result.data.purchase_id}`;
    assert.ok(stored);
    assert.deepEqual([stored.amount,stored.currency,stored.token_unit,Number(stored.quoted),stored.quote_unit,stored.quoted_currency],
-    [Math.round(Number(amount)*100),'USDT','minor',Number(amount),'minor','USDT']);
+    [Math.round(Number(amount)*100),'USD','minor',Number(amount),'minor','USD']);
    if(mode==='package'){
     const constraint={code:'23514',constraint_name:'interaction_tokens_invoice_payment_fields_check'};
-    await assert.rejects(db`UPDATE public.interaction_tokens SET payment_source='paymentwings' WHERE token=${stored.token}`,constraint);
+    await assert.rejects(db`UPDATE public.interaction_tokens SET payment_source='stars' WHERE token=${stored.token}`,constraint);
     await assert.rejects(db`UPDATE public.interaction_tokens SET payload_json=payload_json-'source' WHERE token=${stored.token}`,{code:'23514',constraint_name:'interaction_token_scope'});
-    await assert.rejects(db`UPDATE public.interaction_tokens SET payload_json=payload_json-'amount_unit' WHERE token=${stored.token}`,constraint);
+    await assert.rejects(db`UPDATE public.interaction_tokens SET currency='USDT',payload_json=payload_json-'amount_unit' WHERE token=${stored.token}`,constraint);
    }
    const event=await invoiceEvent(result.data.purchase_id);
-   assert.equal((await ipn({...event,price_currency:'usd'})).status,409);
+   assert.equal((await ipn({...event,price_currency:'usdt'})).status,409);
    assert.equal((await ipn({...event,price_amount:String(stored.amount)})).status,409);
    assert.equal((await ent(user.key)).data.credit_balance,balance);
    const settled=await ipn(event);
@@ -279,6 +308,10 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
   for (const mismatch of [{price_amount:'4.98'},{price_currency:'eur'},{invoice_id:'999000000'},{order_id:another.data.purchase_id}]) {
    assert.equal((await ipn({...facts,...mismatch})).status,409);
   }
+  assert.equal((await attempts(order)).size,0);
+  assert.equal((await finance(order)).external_payment_id,null);
+  assert.equal((await finance(order)).token_payment_id,null);
+  assert.deepEqual(await movements(order),[]);
   assert.equal((await ipn({...facts,actually_paid:'0.09'})).status,200);
   const alternate=new NowPaymentsProvider({apiKey:'fixture',ipnSecret:secret,apiBaseUrl:'https://sandbox.fixture.invalid',
    callbackUrl:'https://fixture.invalid/ipn',successUrl:'https://fixture.invalid/ok',cancelUrl:'https://fixture.invalid/cancel'});
@@ -358,15 +391,174 @@ test('credit commerce with real HTTP, SQL, identity and signed provider fixtures
    assert.equal(row!.n,1);
   }finally{config.webCredits.registrationReward=old;}
  });
- await t.test('refund before grant fences late paid, full refund exactly once',async()=>{
+ await t.test('one hosted invoice accepts independent attempts and retains the first full payment as proof',async()=>{
   const user=await setup();
-  for(const payFirst of [false,true]){
-   const created=await request(user.key,topup(100));const facts=await invoiceEvent(created.data.purchase_id);
-   if(payFirst)assert.equal((await ipn(facts)).status,200);
-   const refund={...facts,payment_status:'refunded'};
-   assert.equal((await ipn(refund)).status,200);assert.equal((await ipn(refund)).status,200);
-   assert.equal((await ipn(facts)).status,200);
+  const created=await request(user.key,{sku:'credit_topup',client_message_id:randomUUID(),settlement:'external',
+   provider:'nowpayments',topup_mode:'custom',topup_payment:{amount:'10',currency:'USD'},
+   expected_price:{amount:'10',currency:'USD'},expected_bonus_credits:0});
+  assert.equal(created.status,202,JSON.stringify(created));
+  const waiting=await invoiceEvent(created.data.purchase_id),finished=secondAttempt(waiting);
+  const id=waiting.order_id;
+  const receive={...finished,pay_amount:'9.987689',actually_paid:'10',pay_currency:'usdt'};
+  assert.equal((await ipn({...waiting,payment_status:'waiting',actually_paid:'0'})).status,200);
+  const unpaid=await finance(id);
+  assert.deepEqual([unpaid.status,unpaid.external_payment_id,unpaid.token_status,unpaid.token_payment_id,unpaid.provider_data],
+   ['pending',null,'active',null,null]);
+  assert.equal((await ipn(receive)).data.status,'fulfilled');
+  for(const payment_status of ['waiting','partially_paid','failed','expired','finished']){
+   assert.equal((await ipn(payment_status==='finished'?receive:{...receive,payment_status,actually_paid:'0'})).status,200);
+  }
+  const paid=await finance(id),state=await attempts(id);
+  assert.deepEqual([paid.status,paid.external_payment_id,paid.token_status,paid.token_payment_id],
+   ['fulfilled',receive.payment_id,'fulfilled',receive.payment_id]);
+  assert.equal(paid.provider_data.external_payment_id,receive.payment_id);
+  assert.deepEqual([paid.provider_data.pay_amount,paid.provider_data.paid_amount],['9.987689','10']);
+  assert.equal(state.get(waiting.payment_id)?.status,'pending');
+  assert.equal(state.get(receive.payment_id)?.status,'paid');
+  assert.equal(state.get(receive.payment_id)?.provider_data.received.paid_amount,'10');
+  assert.deepEqual(await movements(id),[{reason:'topup',amount:1000}]);
+  assert.equal((await ent(user.key)).data.credit_balance,1200);
+ });
+ await t.test('an unpaid legacy ID can be replaced atomically, and a mismatched token leaves all evidence unchanged',async()=>{
+  const user=await setup(),old=await openTopup(user.key),winner=secondAttempt(old),id=old.order_id;
+  const waiting={...old,payment_status:'waiting',actually_paid:'0'};
+  const proof=provider.verifyNotification(JSON.stringify(waiting),signature(waiting));
+  await db`UPDATE app_private.web_purchases SET external_payment_id=${old.payment_id},provider_data=${db.json(proof)} WHERE purchase_id=${id}`;
+  await db`UPDATE public.interaction_tokens SET external_payment_id='777000999'
+   WHERE token=(SELECT payment_token FROM app_private.web_purchases WHERE purchase_id=${id})`;
+  const before=await finance(id);
+  const rejected=await ipn(winner);
+  assert.equal(rejected.status,409);assert.equal(rejected.data.error,'payment_confirmation_conflict');
+  assert.deepEqual(await finance(id),before);assert.equal((await attempts(id)).size,0);
+  assert.deepEqual(await movements(id),[]);
+  await db`UPDATE public.interaction_tokens SET external_payment_id=${old.payment_id}
+   WHERE token=(SELECT payment_token FROM app_private.web_purchases WHERE purchase_id=${id})`;
+  assert.equal((await ipn(winner)).data.status,'fulfilled');
+  const after=await finance(id);
+  assert.deepEqual([after.external_payment_id,after.token_payment_id,after.provider_data.external_payment_id],
+   [winner.payment_id,winner.payment_id,winner.payment_id]);
+  const provisional=(await attempts(id)).get(old.payment_id);
+  assert.equal(provisional?.status,'pending');assert.ok(provisional?.invoice_verified_at);
+  assert.equal(provisional?.provider_data.observation.raw_status,'waiting');
+  assert.deepEqual(await movements(id),[{reason:'topup',amount:100}]);
+ });
+ await t.test('failed and expired attempts remain eligible for later full payment',async()=>{
+  const user=await setup();
+  for(const payment_status of ['failed','expired']){
+   const facts=await openTopup(user.key);
+   assert.equal((await ipn({...facts,payment_status})).status,200);
+   assert.equal((await attempts(facts.order_id)).get(facts.payment_id)?.status,payment_status);
+   assert.equal((await finance(facts.order_id)).status,'pending');
+   assert.equal((await ipn(facts)).data.status,'fulfilled');
+   assert.deepEqual(await movements(facts.order_id),[{reason:'topup',amount:100}]);
+  }
+ });
+ await t.test('concurrent full payments preserve one credit grant and journal additional funds for review',async()=>{
+  const user=await setup(),first=await openTopup(user.key),second=secondAttempt(first),partial=secondAttempt(first);
+  const id=first.order_id;
+  assert.equal((await ipn({...partial,payment_status:'partially_paid',actually_paid:'0.04'})).status,200);
+  await ipn({...partial,payment_status:'waiting',actually_paid:'0'});
+  const results=await Promise.all([ipn(first),ipn(second)]);
+  for(const response of results)assert.equal(response.status,200,JSON.stringify(response));
+  const paid=await finance(id),state=await attempts(id);
+  const winner=paid.external_payment_id;
+  assert.ok([first.payment_id,second.payment_id].includes(winner));
+  assert.equal(paid.token_payment_id,winner);assert.equal(paid.provider_data.external_payment_id,winner);
+  assert.equal(paid.credit_review,null);assert.equal(paid.error_code,null);
+  const extra=state.get(winner===first.payment_id?second.payment_id:first.payment_id);
+  assert.equal(extra?.status,'paid');assert.equal(extra?.review_reason,'additional_payment');
+  assert.equal(extra?.provider_data.received.status,'paid');
+  const extraPartial=state.get(partial.payment_id);
+  assert.equal(extraPartial?.status,'partial');assert.equal(extraPartial?.review_reason,'additional_partial_payment');
+  assert.equal(extraPartial?.provider_data.received.paid_amount,'0.04');
+  assert.deepEqual(await movements(id),[{reason:'topup',amount:100}]);
+ });
+ await t.test('refund of the winning payment fences fulfillment and reverses a granted top-up only once',async()=>{
+  for(const fulfilled of [false,true]){
+   const user=await setup(),winner=await openTopup(user.key),id=winner.order_id;
+   if(fulfilled)assert.equal((await ipn(winner)).data.status,'fulfilled');
+   else{
+    const verified=provider.verifyNotification(JSON.stringify(winner),signature(winner));
+    assert.equal((await repo.confirmVerified(id,verified)).status,'paid');
+    assert.deepEqual(await movements(id),[]);
+   }
+   const refund={...winner,payment_status:'refunded'};
+   for(const event of [refund,refund,winner,secondAttempt(winner)])assert.equal((await ipn(event)).status,200);
+   const order=await finance(id),state=await attempts(id);
+   assert.deepEqual([order.external_payment_id,order.token_payment_id,order.provider_data.status],
+    [winner.payment_id,winner.payment_id,'paid']);
+   assert.equal(order.credit_review,fulfilled?'reversed':'blocked_before_grant');
+   assert.equal(state.get(winner.payment_id)?.status,'refunded');
+   assert.equal(state.get(winner.payment_id)?.provider_data.refund.status,'refunded');
+   assert.equal(state.get(winner.payment_id)?.provider_data.received.status,'paid');
+   assert.ok([...state.values()].some(row=>row.review_reason==='additional_payment'));
+   assert.deepEqual(await movements(id),fulfilled?[{reason:'reversal',amount:-100},{reason:'review',amount:0},{reason:'topup',amount:100}]:
+    [{reason:'review',amount:0}]);
    assert.equal((await ent(user.key)).data.credit_balance,200);
   }
+ });
+ await t.test('refund of a different attempt permits an independent payment and cannot revoke its credits',async()=>{
+  const user=await setup(),refunded=await openTopup(user.key),winner=secondAttempt(refunded),id=winner.order_id;
+  const refund={...refunded,payment_status:'refunded'};
+  for(const event of [refund,refunded]){
+   assert.equal((await ipn(event)).data.status,'pending');
+   assert.deepEqual(await movements(id),[]);
+  }
+  assert.equal((await attempts(id)).get(refunded.payment_id)?.status,'refunded');
+  assert.equal((await ipn(winner)).data.status,'fulfilled');
+  assert.equal((await ipn(refund)).data.status,'fulfilled');
+  assert.equal((await ipn(refunded)).data.status,'fulfilled');
+  assert.equal((await attempts(id)).get(refunded.payment_id)?.status,'refunded');
+  assert.equal((await finance(id)).credit_review,null);
+  assert.equal((await finance(id)).external_payment_id,winner.payment_id);
+  assert.deepEqual(await movements(id),[{reason:'topup',amount:100}]);
+  assert.equal((await ent(user.key)).data.credit_balance,300);
+ });
+ await t.test('a payment ID can only belong to one invoice, including legacy NOWPayments subscriptions',async()=>{
+  const user=await setup(),first=await openTopup(user.key),other=await openTopup(user.key);
+  assert.equal((await http('/web/commerce/nowpayments/ipn','',first,'0'.repeat(128))).status,401);
+  const before=await finance(other.order_id);
+  assert.equal((await ipn({...first,invoice_id:undefined})).status,409);
+  assert.equal((await ipn({...first,payment_status:'waiting'})).status,200);
+  const conflict=await ipn({...other,payment_id:first.payment_id});
+  assert.equal(conflict.status,409);assert.equal(conflict.data.error,'provider_binding_conflict');
+  assert.deepEqual(await finance(other.order_id),before);
+  assert.equal((await attempts(other.order_id)).size,0);assert.deepEqual(await movements(other.order_id),[]);
+
+  const subscription=await request(user.key,{sku:'credit_test_base',client_message_id:randomUUID(),settlement:'external',
+   provider:'nowpayments',expected_price:{amount:'99',currency:'RUB'}});
+  assert.equal(subscription.status,202,JSON.stringify(subscription));
+  const payment=await invoiceEvent(subscription.data.purchase_id);
+  assert.equal((await ipn({...payment,payment_id:first.payment_id})).status,409);
+  assert.equal((await ipn(payment)).data.status,'fulfilled');
+  assert.equal((await attempts(payment.order_id)).size,0);
+  assert.equal((await ipn({...other,payment_id:payment.payment_id})).status,409);
+ });
+ await t.test('status checks are spaced and visit known attempts, verifying invoice ownership with or without an ID',async()=>{
+  const user=await setup(),unverified=await openTopup(user.key),different=secondAttempt(unverified),winner=secondAttempt(unverified);
+  const id=unverified.order_id;
+  // This is the migration shape for a historical ID without sufficient stored proof.
+  await db`INSERT INTO app_private.web_payment_attempts
+   (purchase_id,provider,external_invoice_id,external_payment_id,status,provider_data,created_at)
+   VALUES(${id},'nowpayments',${unverified.invoice_id},${unverified.payment_id},'pending','{}',now()-interval '1 minute')`;
+  await ipn({...different,payment_status:'failed',actually_paid:'0'});
+  await ipn({...winner,payment_status:'expired',actually_paid:'0'});
+  statusResponses.set(unverified.payment_id,{...unverified,invoice_id:undefined});
+  statusResponses.set(different.payment_id,{...different,invoice_id:'900000000'});
+  statusResponses.set(winner.payment_id,{...winner,invoice_id:undefined});
+  const advance=()=>db`UPDATE app_private.web_payment_attempts SET last_checked_at=last_checked_at-interval '31 seconds' WHERE purchase_id=${id}`;
+  const initial=statusChecks.length;
+  const concurrent=await Promise.all([purchaseStatus(user.key,id),purchaseStatus(user.key,id)]);
+  assert.deepEqual(concurrent.map(result=>result.status).sort(),[200,409]);
+  assert.deepEqual(statusChecks.slice(initial),[unverified.payment_id]);
+  assert.equal((await attempts(id)).get(unverified.payment_id)?.invoice_verified_at,null);
+  await advance();
+  assert.equal((await purchaseStatus(user.key,id)).status,409);
+  assert.deepEqual(await movements(id),[]);
+  await advance();
+  assert.equal((await purchaseStatus(user.key,id)).data.status,'fulfilled');
+  assert.deepEqual(statusChecks.slice(initial),[unverified.payment_id,different.payment_id,winner.payment_id]);
+  assert.equal((await finance(id)).provider_data.external_invoice_id,null);
+  assert.deepEqual(await movements(id),[{reason:'topup',amount:100}]);
  });
 });

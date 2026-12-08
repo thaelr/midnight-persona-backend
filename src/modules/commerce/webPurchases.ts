@@ -206,9 +206,21 @@ export async function purchase(repository:WebCommerceRepository,providers:Paymen
   }
  }
 
+export const isNowPaymentsTopupInvoice=(p:WebPurchase)=>
+  p.provider==='nowpayments'&&p.external_kind==='invoice'&&p.quote.kind==='credit_topup';
+
 export async function status(repository:WebCommerceRepository,providers:PaymentProviderRegistry,publicPurchase:(p:WebPurchase)=>PublicPurchase,userId:string,id:string){
   let p=await repository.getOwned(userId,id);
-  if(p.status==='pending'&&p.external_payment_id&&p.provider!=='credits'){
+  if(isNowPaymentsTopupInvoice(p)){
+   if(['pending','failed','expired'].includes(p.status) && !requiresPurchaseReview(p.error_code)){
+    const provider=providers.get(p.provider,'web');
+    if(provider.getStatus)try{
+     verifyProviderScope(p,provider);
+     const attempt=await repository.claimNowPaymentsAttemptCheck(p.purchase_id);
+     if(attempt)p=await repository.confirmVerified(p.purchase_id,await provider.getStatus(attempt,providerInput(p)));
+    }catch(error){if(!(error instanceof ProviderError))throw error;}
+   }
+  }else if(p.status==='pending'&&p.external_payment_id&&p.provider!=='credits'){
    const provider=providers.get(p.provider,'web');
    if(provider.getStatus){try{verifyProviderScope(p,provider);p=await repository.confirmVerified(p.purchase_id,await provider.getStatus(p.external_payment_id,providerInput(p)));}catch(error){if(!(error instanceof ProviderError))throw error;}}
   }
