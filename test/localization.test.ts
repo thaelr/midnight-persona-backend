@@ -51,13 +51,17 @@ test("selected locale falls back per key to Russian and behavior settings stay o
       character_gallery: {
         order: [999],
         vote_url: "https://translations.example/incorrect",
+        web_url: "https://translations.example/incorrect",
         characters: {
           "1": { button_text: "English button" },
         },
       },
     },
   });
-  const service = new LocalizationService(store, testTelegramRuntimeSettings, 60_000);
+  const service = new LocalizationService(store, {
+    ...testTelegramRuntimeSettings,
+    webPublicOrigin: "https://web.example.test",
+  }, 60_000);
 
   const copy = await service.getTelegramCopy("en");
 
@@ -69,6 +73,7 @@ test("selected locale falls back per key to Russian and behavior settings stay o
   assert.equal(copy.character_gallery.characters["1"]?.button_text, "English button");
   assert.deepEqual(copy.character_gallery.order, testTelegramRuntimeSettings.characterGalleryOrder);
   assert.equal(copy.character_gallery.vote_url, testTelegramRuntimeSettings.characterVoteUrl);
+  assert.equal(copy.character_gallery.web_url, "https://web.example.test/?entry=telegram#characters");
 });
 
 test("localization cache refreshes after TTL without a process restart", async () => {
