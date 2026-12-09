@@ -1,6 +1,8 @@
 import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomInt } from "node:crypto";
+import postgres from "postgres";
 import type { AccessContext } from "../src/types.js";
 import { installTestEnv } from "./testEnv.js";
 
@@ -97,6 +99,80 @@ function buildAccessContext(overrides: Partial<AccessContext> = {}): AccessConte
     ...overrides,
   };
 }
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+test("records first starts against the original Telegram account", { skip: !databaseUrl }, async () => {
+  const target = new URL(databaseUrl!);
+  assert.ok(["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.includes("test"));
+  const db = postgres(target.href, { max: 2 });
+  const session = await db.reserve();
+  const telegramId = randomInt(1_000_000_000, 100_000_000_000_000);
+  try {
+    await session`BEGIN`;
+    const [user] = await session`INSERT INTO public.users DEFAULT VALUES RETURNING user_id`;
+    await session`
+      INSERT INTO public.user_identities (user_id, provider, external_id)
+      VALUES (${user!.user_id}, 'supabase', ${String(telegramId)}),
+             (${user!.user_id}, 'telegram', ${String(telegramId + 1)})
+    `;
+    await session`
+      INSERT INTO public.chat_state (chat_id, source, source_user_id)
+      VALUES (${telegramId}, 'web', ${telegramId}),
+             (${telegramId + 4}, 'telegram', ${telegramId + 2}),
+             (${telegramId + 3}, 'telegram', NULL)
+    `;
+    const repo = new ChatAccessRepository(session);
+    const rowsFor = (id: number) => session`
+      SELECT start_param, is_new_user, first_started_at::text FROM app_private.telegram_acquisition
+      WHERE telegram_user_id = ${id} ORDER BY start_param COLLATE "C"
+    `;
+    await session`SET LOCAL ROLE service_role`;
+    await repo.recordTelegramAcquisition(telegramId, "stroka");
+    await session`RESET ROLE`;
+    // A retry must preserve the original timestamp even when the database clock has advanced.
+    await session`UPDATE app_private.telegram_acquisition SET first_started_at = now() - interval '1 day'
+      WHERE telegram_user_id = ${telegramId}`;
+    const first = await rowsFor(telegramId);
+    assert.equal(first.length, 1);
+    assert.equal(first[0]!.is_new_user, true, "a Web identity or state does not count as Telegram history");
+    await session`SET LOCAL ROLE service_role`;
+    await repo.recordTelegramAcquisition(telegramId, "stroka");
+    await repo.recordTelegramAcquisition(telegramId, "Stroka");
+    await repo.recordTelegramAcquisition(telegramId + 1, "post");
+    await repo.recordTelegramAcquisition(telegramId + 2, "post");
+    await repo.recordTelegramAcquisition(telegramId + 3, "post");
+    await session`RESET ROLE`;
+    const sameAccount = await rowsFor(telegramId);
+    assert.deepEqual(sameAccount.map(row => [row.start_param, row.is_new_user]), [["Stroka", false], ["stroka", true]]);
+    assert.deepEqual(sameAccount[1], first[0]);
+    for (const id of [telegramId + 1, telegramId + 2, telegramId + 3]) {
+      assert.deepEqual((await rowsFor(id)).map(row => row.is_new_user), [false]);
+    }
+  } finally {
+    await session`ROLLBACK`;
+    session.release();
+    await db.end();
+  }
+});
+
+test("concurrent starts of one Telegram account and campaign leave one row", { skip: !databaseUrl }, async () => {
+  const target = new URL(databaseUrl!);
+  assert.ok(["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.includes("test"));
+  const db = postgres(target.href, { max: 4 });
+  const telegramId = randomInt(1_000_000_000, 100_000_000_000_000);
+  try {
+    const repo = new ChatAccessRepository(db);
+    await Promise.all(Array.from({ length: 4 }, () => repo.recordTelegramAcquisition(telegramId, "post")));
+    const rows = await db`
+      SELECT start_param, is_new_user FROM app_private.telegram_acquisition WHERE telegram_user_id = ${telegramId}
+    `;
+    assert.deepEqual(rows.map(row => [row.start_param, row.is_new_user]), [["post", true]]);
+  } finally {
+    await db`DELETE FROM app_private.telegram_acquisition WHERE telegram_user_id = ${telegramId}`;
+    await db.end();
+  }
+});
 
 test("creates the Telegram routing state and loads its access context", async () => {
   const calls: QueryCall[] = [];

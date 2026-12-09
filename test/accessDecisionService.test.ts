@@ -100,6 +100,7 @@ type DismissCall = {
 };
 
 type MockRepository = {
+  recordTelegramAcquisition: (telegramUserId: number, startParam: string) => Promise<void>;
   admitMessage: (userId: string, chatId: number, messageKey: string, timeZone: string, limit: number) => Promise<{allowed: boolean; turnsToday: number; subscriptionActive: boolean; sceneAccessActive: boolean}>;
   calls: RepositoryCall[];
   languageCalls: LanguageCall[];
@@ -230,6 +231,7 @@ function createService(
     languageCalls,
     navigationCalls,
     dismissCalls,
+    async recordTelegramAcquisition() {},
     async admitMessage(_userId, _chatId, _messageKey, _timeZone, limit) { return { allowed: context.subscription_active || context.scene_access_active || context.turns_today < limit, turnsToday: context.turns_today, subscriptionActive: context.subscription_active, sceneAccessActive: context.scene_access_active }; },
     async ensureAndLoadAccessContext(
       chatId,
@@ -304,6 +306,7 @@ function createService(
   };
 
   return {
+    repository,
     service: new AccessDecisionService(repository, {
       async getTelegramCopy() {
         return testTelegramUxCopy;
@@ -324,6 +327,89 @@ function createService(
     dismissCalls,
   };
 }
+
+function privateStart(text: string, updateId = 555) {
+  const telegramUserId = 7_000_000_123;
+  return {
+    ...buildRequest(),
+    chat_id: telegramUserId,
+    source_user_id: telegramUserId,
+    update_id: updateId,
+    command: "/start",
+    event_type: "command.received",
+    route_target: "command",
+    user_message: text,
+    raw_update: {
+      update_id: updateId,
+      message: {
+        text,
+        chat: { id: telegramUserId, type: "private" },
+        from: { id: telegramUserId, is_bot: false },
+      },
+    },
+  };
+}
+
+test("records the original sender and case-sensitive start tag before navigation and access state", async () => {
+  const { service, repository, navigationCalls, calls } = createService(buildAccessContext({ terms_accepted_at: null }));
+  const attempts: Array<[number, string, number, number]> = [];
+  repository.recordTelegramAcquisition = async (id, tag) => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    attempts.push([id, tag, navigationCalls.length, calls.length]);
+  };
+  const plain = await service.evaluate(privateStart("/start"));
+  const tags = ["stroka", "stroka", "Post_9-", "x".repeat(64)];
+  for (const [i, tag] of tags.entries()) {
+    const input = privateStart(`/start ${tag}`, 556 + i);
+    const result = await service.evaluate(input);
+    assert.equal(result.action, plain.action);
+    assert.equal(result.decision, plain.decision);
+    assert.equal(result.reason, plain.reason);
+  }
+  assert.deepEqual(attempts, tags.map((tag, i) => [7_000_000_123, tag, i + 1, i + 1]));
+});
+
+test("ignores malformed tags, non-private messages and synthetic starts", async (t) => {
+  const { service, repository } = createService();
+  const record = t.mock.method(repository, "recordTelegramAcquisition");
+  const original = privateStart("/start post");
+  const { message } = original.raw_update;
+  const withMessage = (overrides: Partial<typeof message>) => ({
+    ...original, raw_update: { ...original.raw_update, message: { ...message, ...overrides } },
+  });
+  const ignored = [
+    ...["/start", "/start ", "/start a b", "/start a.b", "/start метка", "/start@other_bot post",
+      "/start a\nb", "/start a\tb", "/start post\n", `/start ${"x".repeat(65)}`].map((text) => privateStart(text)),
+    { ...original, source: "web" },
+    { ...original, command: "/menu" },
+    { ...original, event_type: "callback_query.received" },
+    { ...original, continuation_navigation_revision: 2 },
+    { ...original, raw_update: { edited_message: message } },
+    { ...original, raw_update: null },
+    { ...original, update_id: 812 },
+    { ...original, source_user_id: 42 },
+    { ...original, chat_id: 42 },
+    withMessage({ chat: { ...message.chat, type: "group" } }),
+    withMessage({ from: { ...message.from, is_bot: true } }),
+  ];
+  for (const input of ignored) {
+    await service.evaluate(input);
+  }
+  assert.equal(record.mock.callCount(), 0);
+});
+
+test("logs an acquisition failure and returns the same start decision", async (t) => {
+  const { service, repository } = createService();
+  const input = privateStart("/start stroka");
+  const expected = await service.evaluate(input);
+  const failure = Object.assign(new Error("database unavailable"), { code: "ECONNRESET" });
+  t.mock.method(repository, "recordTelegramAcquisition", async () => { throw failure; });
+  const warn = t.mock.fn();
+
+  assert.deepEqual(await service.evaluate(input, { warn }), expected);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.deepEqual(warn.mock.calls[0]?.arguments, [{ code: "ECONNRESET" }, "Telegram acquisition recording failed"]);
+});
 
 async function withMaintenanceConfig<T>(
   enabled: boolean,
