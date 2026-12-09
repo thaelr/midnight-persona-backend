@@ -1,6 +1,7 @@
 import { normalizeInvoiceTokens, getSourceSortOrder, buildPaymentOption, buildOfferItem, groupOfferItems, getFirstAvailablePaymentSource, selectLegacyPrimaryRow, buildTopLevelPaymentFields, renderUx, sourcePhotoUrl, videoPaymentCleanupUrls, deliveryResponse, paymentOptionPrices } from './mediaCommerce/paymentResponses.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { VideoCommerceRepository } from '../modules/media/videoRepository.js';
+import { visibleVideoNavigation } from '../modules/media/videoPanelEvidence.js';
 import type { VideoPassOfferContext } from '../modules/media/videoRepository.js';
 import { calculateMediaPriceRequired, hasSceneAccess, hasVideoAccess, hasVideoGift } from '../modules/access/actionEligibility.js';
 import type { VideoContext, VideoDelivery, VideoUi } from '../modules/media/videoRepository.js';
@@ -29,7 +30,11 @@ import { MediaCommerceOperationError, runRepositoryOperation } from '../mediaCom
 import { getInvoicePurchaseId, getInvoiceFeatureKey, buildPurchaseGroupKey, upsertCurrentPaymentAttempts, resolveSbpCheckout, prepareRenderablePaymentRows } from '../modules/commerce/checkout.js';
 import { applySubscriptionPlanOverrides, applySceneUnlockOverride } from '../modules/products/planOverrides.js';
 import type { MediaRepository } from '../mediaCommerce/repositoryContract.js';
-import { evaluatePrecheckout, evaluatePaymentSuccess } from '../modules/commerce/paymentLifecycle.js';
+import { MediaRepositoryContractError } from '../mediaCommerceRepository/errors.js';
+import { evaluatePrecheckout, evaluatePaymentSuccess, paidInvoiceFulfillment } from '../modules/commerce/paymentLifecycle.js';
+import { resolveInvoiceActionResult } from '../modules/commerce/paymentFlow.js';
+import { InsufficientCreditsError, WebError } from '../web/types.js';
+import { TelegramCreditDelivery, type TelegramCreditReference } from '../modules/commerce/telegramCreditDelivery.js';
 import { resolveAbTestSelection } from '../modules/experiments/selection.js';
 
 export { MediaCommerceOperationError } from '../mediaCommerce/operations.js';
@@ -50,6 +55,8 @@ type SubscriptionCatalogPlan = ReturnType<typeof resolveSubscriptionPlans>[numbe
   upgrade_discount_percent?:number;
 };
 const FREE_CALLBACK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+type TelegramCreditPlan = {sku:string; amount_crd?:number|null; original_amount_crd?:number|null; promo_key_crd?:string|null};
+const photoClickInvoiceToken = (offerToken: string) => 'photo-unlock-click:' + offerToken;
 
 function replaceCount(template: string, count: number): string {
   return template.replaceAll("{count}", String(count));
@@ -348,6 +355,7 @@ export class MediaCommerceDecisionService {
     private readonly videos: VideoCommerceRepository = new VideoCommerceRepository(),
     private readonly videoSigner: typeof signVideoUrl = signVideoUrl,
     private readonly localization: MediaLocalizationReader | null = null,
+    private readonly creditDelivery = new TelegramCreditDelivery(),
   ) {
     this.resolveSbpCheckout = resolveSbpCheckout.bind(null, this.repository, this.videos);
   }
@@ -355,6 +363,19 @@ export class MediaCommerceDecisionService {
   async evaluate(
     input: MediaCommerceDecisionRequest,
   ): Promise<MediaCommerceDecisionResponse> {
+    if (input.interaction_mode === 'acknowledge_credit_delivery') {
+      const { credit_purchase_id: id, payment_token: token, chat_id: chat, credit_delivery_lease: lease } = input;
+      const accepted = id && token && chat && lease && await this.creditDelivery.acknowledge(id, token, chat, lease);
+      if (!accepted) throw new Error('telegram_credit_receipt_unconfirmed');
+      return {...buildBaseResponse(input, 'noop'), reason:'telegram_credit_delivered'};
+    }
+    let recovery: TelegramCreditReference | null = null;
+    if (input.interaction_mode === 'recover_credit_purchase') {
+      recovery = input.credit_purchase_id ? await this.creditDelivery.lookup(input.credit_purchase_id) : null;
+      if (!recovery) return {...buildBaseResponse(input, 'noop'), reason:'credit_recovery_inactive'};
+      input = {interaction_mode:'recover_credit_purchase',chat_id:recovery.chat_id,telegram_chat_id:recovery.telegram_chat_id,
+        source_user_id:recovery.telegram_chat_id,target_message_id:recovery.target_message_id,commerce_capabilities_version:1};
+    }
     const language = this.localization && this.repository.loadAccountLanguage
       ? await this.repository.loadAccountLanguage(
         normalizePositiveInteger(input.chat_id ?? input.telegram_chat_id),
@@ -376,7 +397,7 @@ export class MediaCommerceDecisionService {
       : {};
 
     return runWithMediaLocalization({ language, uxCopy, commerceCopy }, async () => {
-      const response = await this.evaluateLocalized(input);
+      const response = recovery ? await this.resumeCreditPurchase(recovery, buildBaseResponse(input,'callback')) : await this.evaluateLocalized(input);
       return { ...response, language, ux_copy: uxCopy };
     });
   }
@@ -508,6 +529,7 @@ export class MediaCommerceDecisionService {
   }
 
   private async decorateChatVideoOffer(base:MediaCommerceDecisionResponse) {
+    if(base.commerce_capabilities && base.telegram_credit_ui?.insufficient_callback_data) return base;
     if(base.source==='commerce_subscriptions'&&base.commerce_ui)return base;
     if(base.operation==='scene_access_activated'){
       if(base.commerce_ui)return base;
@@ -560,8 +582,9 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
         const upgrades=plans.flatMap(plan=>{
             const quote=eligibleFullUpgrade(plan,plan.tier,nominal,false);
             if(!quote)return [];
-            if(quote.amount_xtr<=0)return [];
+            if(quote.amount_xtr<=0 && !(quote.amount_crd!=null && quote.amount_crd>0))return [];
             return [{...plan,amount_xtr:quote.amount_xtr,base_sku:quote.base_sku,amount_rub:quote.amount_rub&&quote.amount_rub>0?quote.amount_rub:null,
+              amount_crd:quote.amount_crd??undefined,original_amount_crd:quote.original_amount_crd,final_amount_crd:quote.amount_crd,
               subscription_change:'upgrade' as const,upgrade_base_sku:quote.base_sku,
               upgrade_discount_percent:config.MEDIA_UPGRADE_DISCOUNT_PERCENT,
               description:renderUx(getMediaUxCopy().video?.full_upgrade_description,{description:plan.description})}];
@@ -576,7 +599,8 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
 
   private subscriptionCommerceItem(plan:Awaited<ReturnType<MediaCommerceDecisionService['availableSubscriptionPlans']>>['plans'][number]):CommerceProduct|null {
     const prices=getPaymentPrices(plan);
-    const price=prices[0];
+    const price=prices[0] ?? (plan.amount_crd && plan.amount_crd>0
+      ? {amount:plan.amount_crd,original_amount:plan.original_amount_crd,currency:'CRD' as const} : null);
     if(!price)return null;
     const tier=plan.tier==='full'?'full':'base';
     return {feature_key:tier,sku:plan.sku,subscription_tier:tier,duration_days:plan.days,
@@ -607,6 +631,18 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
       products};
   }
 
+  private issueCreditPayment(base:MediaCommerceDecisionResponse,plan:TelegramCreditPlan|undefined|null,
+    payload:Record<string,unknown>,rows:InteractionTokenRow[]):NonNullable<CommerceProduct['credit_payment']>|undefined {
+    if (!plan || !Number.isSafeInteger(plan.amount_crd) || Number(plan.amount_crd) <= 0
+      || !base.chat_id || !base.telegram_chat_id || !payload.user_id) return;
+    const amount = Number(plan.amount_crd);
+    const original = plan.original_amount_crd ?? null;
+    const row = this.videoToken(base,'commerce_credit_pay',{...payload,sku:plan.sku,quoted_crd:amount,
+      original_amount_crd:original,promo_key_crd:plan.promo_key_crd??null});
+    rows.push(row);
+    return {source:'crd',currency:'CRD',amount,original_amount:original,callback_data:row.token};
+  }
+
   /** One video-request payload shared by the root offer and the post-delivery button restore. */
   private videoRequestToken(base:MediaCommerceDecisionResponse,snapshot:Record<string,unknown>,panel:number|null,
     video:{video_id:string;requested_photo_uuid:string;source_photo_uuid:string}|null) {
@@ -630,10 +666,15 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
 
   private async commerceRoot(base:MediaCommerceDecisionResponse,surface:CommerceSurface,ctx?:VideoContext|null,
     root?:CommerceUi['return_context'],authorizedRows:InteractionTokenRow[] = [],
-    knownOffer?:Awaited<ReturnType<MediaCommerceDecisionService['sceneOffer']>>) {
+    knownOffer?:Awaited<ReturnType<MediaCommerceDecisionService['sceneOffer']>>,
+    openedFeature?:NonNullable<CommerceCapabilitiesV1['selected_purchase']>,
+    checkout:{retainedFeature?:unknown; mediaOrigin?:Record<string,unknown>|null}={}) {
     if(!base.chat_id)return base;
     const photo=surface==='photo'||(surface==='daily_photos'&&!!ctx?.panel_photo_uuid), panel=base.target_message_id??base.panel_message_id??null;
     const offer=knownOffer??await this.sceneOffer(base);
+    const command = surface==='subscription' && base.subscription_offer_reason==='subscription_command' && base.source!=='commerce_subscriptions';
+    const wallet=command && base.commerce_capabilities_version===1 && base.telegram_chat_id
+      ? await this.repository.getTelegramCreditState?.(base.chat_id,base.telegram_chat_id) : null;
     const current=!!base.scene_session_id && offer.scene_session_id===base.scene_session_id;
     const trustedFirstPhoto=base.operation==='edit_photo' && !!base.selected_uuid && !!offer.matching_video &&
       !!base.media_signature && base.media_signature===offer.media_signature;
@@ -653,7 +694,9 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
       passVideo:current && (photo ? videoAvailable : offer.available),
     });
     const hasPreparedSubscriptions=(base.subscription_offer_items?.length??0)>0;
-    const availableSubscriptions=hasPreparedSubscriptions?null:
+    const needsCreditPlans=base.commerce_capabilities_version===1 && (config.MEDIA_SUBSCRIPTION_PLANS_JSON.some(plan=>plan.amount_crd!=null)
+      || abParams.plans?.some(plan=>plan.amount_crd!=null));
+    const availableSubscriptions=hasPreparedSubscriptions&&!needsCreditPlans?null:
       await this.availableSubscriptionPlans(base.chat_id,base.scene_session_id??null,abParams,ctx,offer.full_active);
     const canSubscriptions=hasPreparedSubscriptions || !!availableSubscriptions?.plans.length;
     const photoEntry=base.token_rows?.find(row=>row.action_kind==='free_photo_unlock');
@@ -664,7 +707,8 @@ currency:price.currency,prices,...(token?{callback_data:token}:{}),
       ? {...oldEntry,token:buildStableCallbackToken(['free_scene_unlock',base.chat_id,base.scene_session_id,base.turn_no,panel,prior])} : oldEntry;
     const snap={surface,opened_photo:photo,root_text:root?.text??base.caption_text??base.panel_text??base.text??null,
   root_entities:root?.entities??parseJsonArray(base.caption_entities_json??base.panel_entities_json)??[],root_markup:root?.reply_markup??base.current_reply_markup??null,
-  root_receipts:base.subscription_invoice_tokens??[],photo_token:base.token_rows?.find(row=>row.action_kind==='free_photo_unlock')?.token??null,
+  root_receipts:base.subscription_invoice_tokens??[],subscription_offer_id:base.subscription_offer_id??null,
+  subscription_offer_reason:base.subscription_offer_reason??null,photo_token:base.token_rows?.find(row=>row.action_kind==='free_photo_unlock')?.token??null,
   scene_token:sceneEntry?.token??null,
   selected_payment_source:base.selected_payment_source??null,
   payment_source_toggle_tokens:base.payment_source_toggle_tokens??null,
@@ -705,16 +749,24 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
     }
     if(availableSubscriptions){
       products.push(...availableSubscriptions.plans.flatMap(plan=>{
+        if(hasPreparedSubscriptions && (products.some(product=>product.sku===plan.sku)
+          || !(plan.amount_crd!=null && plan.amount_crd>0) || getPaymentPrices(plan).some(price=>price.source==='stars'))) return [];
         const item=this.subscriptionCommerceItem(plan);
         return item?[item]:[];
       }));
     }
     if(sceneEntry && (balance?.free_scene_unlocks??0)>0)actions.bonus_scene=sceneEntry.token;
-    if(photoEntry){
+    if(photoEntry && !hasSceneAccess(offer)){
       const plan=resolvePhotoPlanBySku(typeof photoEntry.payload_json.photo_sku==='string'?photoEntry.payload_json.photo_sku:base.photo_sku);
       if((balance?.free_photo_unlocks??0)>0)actions.bonus_photo=photoEntry.token;
       else if(plan){
-        const row=this.videoToken(base,'commerce_photo_pay',{...snap,photo_token:photoEntry.token,photo_sku:plan.sku});
+        // Bind the neighboring expanded offer to this issued PHOTO action.
+        // Only stored invoice IDs travel with it. Links and prices are read again on click.
+        const row=this.videoToken(base,'commerce_photo_pay',{...snap,photo_token:photoEntry.token,photo_sku:plan.sku,
+          ...(openedFeature ? {open_feature_checkout: {
+            feature_key: openedFeature.feature_key, sku: openedFeature.sku, purchase_context: openedFeature.purchase_context,
+            invoice_tokens: openedFeature.payment_options.map(option => option.token),
+          }} : {})});
         const copy=parseJsonObject(parseJsonObject(getMediaCommerceCopy().product_types)?.photo);
         const prices=getPaymentPrices(plan);
         const price=prices[0];
@@ -758,9 +810,62 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
           capabilityRows.push(select);product.callback_data=select.token;
         }
       }
+      for (const product of capabilityProducts) {
+        if (!product.callback_data || product.gift_available || (product.feature_key==='scene_unlock' && actions.bonus_scene)) continue;
+        const sub = product.subscription_tier ? availableSubscriptions?.plans.find(plan=>plan.sku===product.sku) : undefined;
+        const plan = sub ?? (product.feature_key==='photo_unlock' ? resolvePhotoPlanBySku(product.sku)
+          : product.feature_key==='scene_unlock' ? scenePlan : product.feature_key==='video_pass' ? passPlan
+          : product.feature_key==='video_unlock' ? unlockPlan : null);
+        if (!plan || plan.sku!==product.sku) continue;
+        const clip = product.purchase_context==='access_and_video' ? ctx?.video : undefined;
+        if (product.purchase_context==='access_and_video' && !clip) continue;
+        const credit = this.issueCreditPayment(base,plan,{...capabilitySnap,
+          user_id:command && sub ? wallet?.user_id : capabilitySnap.user_id,
+          parent_offer_token:product.callback_data,feature_key:product.feature_key,
+          ...((surface==='photo'||surface==='daily_photos') && (product.feature_key==='scene_unlock' ||
+            (product.feature_key==='video_pass' && product.purchase_context==='access_only'))
+            ? {commerce_origin:{...capabilitySnap,target_message_id:panel,scene_session_id:base.scene_session_id}} : {}),
+          ...(sub && base.source==='commerce_subscriptions' && checkout.mediaOrigin ? {commerce_origin:checkout.mediaOrigin} : {}),
+          purchase_variant:product.purchase_variant??null,purchase_context:product.purchase_context??null,
+          paid_scene_unlock_token:product.feature_key==='video_pass' ? passPlan?.paid_scene_unlock_token??null : null,
+          duration_days:product.duration_days??null,
+          subscription_days:sub?.days??null,subscription_change:sub?.subscription_change??(sub?'renew':null),
+          subscription_tier:sub?.tier??(sub?'base':null),upgrade_base_sku:sub?.upgrade_base_sku??null,
+          offer_id:base.subscription_offer_id??null,subscription_offer_reason:base.subscription_offer_reason??null,
+          credit_origin_source:base.source??null,
+          existing_stars_tokens:sub ? (base.subscription_offer_items?.find(offer=>offer.sku===product.sku)?.payment_options??[])
+            .filter(option=>option.source==='stars').map(option=>option.token)
+            : openedFeature?.sku===product.sku && openedFeature.purchase_context===product.purchase_context
+              ? openedFeature.payment_options.map(option=>option.token) : [],
+          ...(product.feature_key==='photo_unlock' ? {open_feature_checkout:openedFeature ? {
+            feature_key:openedFeature.feature_key,sku:openedFeature.sku,purchase_context:openedFeature.purchase_context,
+            invoice_tokens:openedFeature.payment_options.map(option=>option.token),
+          } : checkout.retainedFeature??null} : {}),
+          video_id:clip?.video_id??null,requested_photo_uuid:clip?.requested_photo_uuid??null,
+          source_photo_uuid:clip?.source_photo_uuid??null,
+        },capabilityRows);
+        if (credit) product.credit_payment=credit;
+      }
       const refresh=panel?this.videoToken(base,'commerce_ui_refresh',capabilitySnap):null;
       if(refresh)capabilityRows.push(refresh);
       capabilities=this.commerceCapabilities(base,surface,panel,capabilityProducts,actions,authorizedRows,refresh?.token,subscriptions);
+      const subCredits=capabilityProducts.some(product=>product.subscription_tier && product.credit_payment);
+      if (subCredits && !base.subscription_invoice_tokens?.length && base.subscription_offer_id) {
+        base={...base,subscription_credit_tokens:capabilityProducts.flatMap(product=>
+          product.subscription_tier && product.credit_payment ? [product.credit_payment.callback_data] : [])};
+      }
+      if (subCredits && base.subscription_invoice_tokens?.length && base.subscription_offer_id) {
+        const switches:Record<string,string>={};
+        for (const currency of ['stars','crd'] as const) {
+          const toggle=this.videoToken(base,'subscription_payment_source_toggle',{...snap,offer_id:base.subscription_offer_id,
+            invoice_tokens:base.subscription_invoice_tokens,selected_payment_source:'stars',credit_catalog_currency:currency,
+            subscription_offer_reason:base.subscription_offer_reason,source:base.source});
+          capabilityRows.push(toggle);
+          switches[currency]=toggle.token;
+        }
+        base={...base,telegram_credit_ui:{...base.telegram_credit_ui,catalog_currency:base.telegram_credit_ui?.catalog_currency??'crd',
+          catalog_toggles:switches}};
+      }
       if (
         photo &&
         root &&
@@ -801,6 +906,11 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
       rows.push(...capabilityRows);
     }
     if(rows.length)await this.repository.upsertCallbackTokens(rows);
+    if (capabilities && (command || capabilities.products.some(product=>product.credit_payment))) {
+      const url=config.WEB_PUBLIC_ORIGIN ? new URL('/?entry=telegram#profile/access',config.WEB_PUBLIC_ORIGIN).href : undefined;
+      base={...base,telegram_credit_ui:{...base.telegram_credit_ui,...(command?{command:true}:{}),
+        ...(wallet?{balance:wallet.balance}:{}),...(url?{topup_url:url}:{})}};
+    }
     const kind=surface==='subscription'||surface==='daily_messages'?'subscription':'photo';
     const ui:CommerceUi={surface,step:'root',actions,products,return_context:root??{kind,message_id:panel,
       text:snap.root_text,entities:snap.root_entities}};
@@ -809,7 +919,7 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
       const canUnlock=Boolean(actions.bonus_scene || products.some(product=>product.feature_key==='scene_unlock'));
       const text=canUnlock?copy?.daily_messages_with_web_unlock:copy?.daily_messages_with_web;
       if(text && copy?.continue_on_web){
-        const url=await this.repository.getTelegramWebContinuationUrl?.(base.chat_id,offer.user_id);
+        const url=base.chat_id ? await this.repository.getTelegramWebContinuationUrl?.(base.chat_id,offer.user_id) : null;
         if(url)ui.web_continuation={url,button_text:copy.continue_on_web,text};
       }
     }
@@ -822,7 +932,8 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
 
   private async restoredCommerceRoot(base:MediaCommerceDecisionResponse,surface:CommerceSurface,ctx:VideoContext|null,
     root:CommerceUi['return_context'],snap:Record<string,unknown>,
-    knownOffer?:Awaited<ReturnType<MediaCommerceDecisionService['sceneOffer']>>) {
+    knownOffer?:Awaited<ReturnType<MediaCommerceDecisionService['sceneOffer']>>,
+    openedFeature?:NonNullable<CommerceCapabilitiesV1['selected_purchase']>) {
     const receipts=Array.isArray(snap.root_receipts)?snap.root_receipts:[];
     const subs=groupOfferItems(await this.currentSubscriptionRows(receipts,base));
     const tokenRows:InteractionTokenRow[]=[];
@@ -834,7 +945,146 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
     }
     const authorized=await this.allowRootButtons(root,receipts,base);
     return this.commerceRoot({...base,caption_text:root.text,current_uuid:typeof snap.source_photo==='string'?snap.source_photo:base.current_uuid,
-      subscription_offer_items:subs,token_rows:tokenRows,subscription_invoice_tokens:receipts as string[]},surface,ctx,root,authorized,knownOffer);
+      subscription_offer_items:subs,token_rows:tokenRows,subscription_invoice_tokens:receipts as string[]},surface,ctx,root,authorized,knownOffer,openedFeature,
+      {retainedFeature:snap.open_feature_checkout,mediaOrigin:parseJsonObject(snap.commerce_origin)});
+  }
+
+  private async restoreVisiblePanelCheckout(
+    caps: CommerceCapabilitiesV1 | undefined, payload: Record<string, unknown>, markup: unknown,
+    base: MediaCommerceDecisionResponse, ctx: VideoContext | null, offer: VideoPassOfferContext, restore: 'photo' | 'feature',
+  ) {
+    if (caps?.context.kind !== 'photo' || !caps.context.message_id || !base.chat_id || !base.scene_session_id) return;
+    const feature = restore === 'feature' ? parseJsonObject(payload.open_feature_checkout) : null;
+    const product = caps.products.find(candidate => restore === 'photo'
+      ? candidate.feature_key === 'photo_unlock'
+      : feature && candidate.feature_key === feature.feature_key && candidate.sku === feature.sku
+        && candidate.purchase_context === feature.purchase_context);
+    if (!product?.callback_data || product.gift_available) return;
+    const ids = feature ? normalizeInvoiceTokens(feature.invoice_tokens)
+      : restore === 'photo' && typeof payload.photo_token === 'string' ? [photoClickInvoiceToken(payload.photo_token)] : [];
+    if (!ids.length || !getMediaPaymentMethods().includes('stars')) return;
+    const keyboard = parseJsonObject(markup)?.inline_keyboard;
+    if (!Array.isArray(keyboard)) return;
+    const urls = new Set(keyboard.flat().map(button => parseJsonObject(button)?.url).filter(url => typeof url === 'string'));
+    if (!urls.size) return;
+
+    // The Telegram keyboard only identifies which row was open. The stored
+    // invoice and the newly authorized product supply every payment field.
+    let rows: StoredInvoiceToken[];
+    try {
+      rows = await this.repository.loadStoredInvoiceTokens(ids);
+    } catch (error) {
+      // Older malformed invoice snapshots cannot restore a checkout. Failure
+      // of the optional restore must not discard the newly selected purchase.
+      if (error instanceof MediaRepositoryContractError && error.operation === 'media_load_stored_invoice_tokens'
+        && error.field === 'payload_json') return;
+      throw error;
+    }
+    const options = rows.filter(row => {
+      const quote = parseJsonObject(row.payload_json);
+      if (!quote) return false;
+      const origin = parseJsonObject(quote.commerce_origin);
+      const url = row.checkout_url ?? row.invoice_link;
+      const photo = origin ? origin.source_photo : quote.current_uuid;
+      const price = product.prices?.find(value => value.source === 'stars' && value.currency === 'XTR');
+      if (!price || price.amount !== Number(row.amount)
+        || (price.original_amount ?? price.amount) !== Number(quote.original_amount_xtr ?? row.amount)
+        || (product.promo_key ?? null) !== (quote.promo_key ?? null)) return false;
+      if ((row.action_kind != null && row.action_kind !== quote.action_kind)
+        || (quote.user_id != null && quote.user_id !== offer.user_id)) return false;
+      if (product.purchase_variant === 'scene_unlock_upgrade'
+        && (!offer.paid_scene_unlock_token || quote.paid_scene_unlock_token !== offer.paid_scene_unlock_token)) return false;
+      return ids.includes(row.token) && row.kind === 'invoice_payload'
+        && Number(row.chat_id) === base.chat_id && row.scene_session_id === base.scene_session_id
+        && row.status === 'invoice_sent' && !isExpired(row.expires_at)
+        && row.payment_source === 'stars' && row.currency === 'XTR' && row.sku === product.sku
+        && Number(quote.target_message_id) === caps.context.message_id
+        && (quote.media_signature ?? null) === caps.context.media_signature
+        && (photo ?? null) === caps.context.current_uuid
+        && (restore === 'photo' ? quote.action_kind === 'photo_payment'
+          : quote.action_kind === 'feature_payment' && quote.feature_key === product.feature_key
+            && (quote.purchase_variant ?? null) === (product.purchase_variant ?? null)
+            && (product.purchase_context !== 'access_and_video' || (!!ctx?.video && quote.video_id === ctx.video.video_id)))
+        && typeof url === 'string' && urls.has(url);
+    }).map(buildPaymentOption);
+    if (!options.length) return;
+    if (restore === 'photo') {
+      product.payment_options = options;
+      caps.photo_checkout_open = true;
+    } else {
+      caps.retained_feature_purchase = { feature_key: product.feature_key, sku: product.sku,
+        purchase_variant: product.purchase_variant, purchase_context: product.purchase_context, payment_options: options };
+    }
+  }
+
+  private async renderCreditInsufficient(base:MediaCommerceDecisionResponse,payload:Record<string,unknown>,
+    input:MediaCommerceDecisionRequest,balance:number):Promise<MediaCommerceDecisionResponse> {
+    const message=parseJsonObject(parseJsonObject(parseJsonObject(input.raw_update)?.callback_query)?.message);
+    const panel=normalizePositiveInteger(message?.message_id??input.target_message_id??base.target_message_id??base.inbound_message_id);
+    const markup=message?.reply_markup??base.current_reply_markup;
+    const stale=():MediaCommerceDecisionResponse=>({...base,operation:'noop',callback_valid:false,
+      callback_answer_text:getMediaUxCopy().payment_errors.stale,reason:'commerce_screen_stale'});
+    if (!panel || !base.chat_id) return stale();
+    const surface=payload.surface;
+    const url=config.WEB_PUBLIC_ORIGIN ? new URL('/?entry=telegram#profile/access',config.WEB_PUBLIC_ORIGIN).href : undefined;
+    const copy=getMediaUxCopy().commerce_ui;
+    const answer={callback_valid:true,callback_answer_text:copy?.credit_insufficient,callback_show_alert:false};
+    const feature=payload.feature_key;
+    const invoiceIds=feature==='photo_unlock' && typeof payload.photo_token==='string' ? [photoClickInvoiceToken(payload.photo_token)]
+      : normalizeInvoiceTokens(payload.existing_stars_tokens);
+    const keyboard=parseJsonObject(markup)?.inline_keyboard;
+    const shown=new Set(Array.isArray(keyboard)?keyboard.flat().map(value=>parseJsonObject(value)?.url):[]);
+    const invoiceRows=invoiceIds.length ? await this.repository.loadStoredInvoiceTokens(invoiceIds) : [];
+    const options=invoiceRows.filter(row=>row.payment_source==='stars' && row.status==='invoice_sent' && !isExpired(row.expires_at)
+      && Number(row.chat_id)===base.chat_id && row.scene_session_id===base.scene_session_id && row.sku===payload.sku
+      && shown.has(row.checkout_url??row.invoice_link)).map(buildPaymentOption);
+    if (surface==='feature_offer' && feature==='fast_scene_skip') {
+      const plan=resolveActionPlanByFeatureKey('fast_scene_skip');
+      const rows:InteractionTokenRow[]=[];
+      const credit=this.issueCreditPayment({...base,target_message_id:panel},plan,payload,rows);
+      if (!credit || credit.amount<=balance) return stale();
+      await this.repository.upsertCallbackTokens(rows);
+      return {...base,...answer,operation:'feature_payment_options_revealed',feature_key:feature,target_message_id:panel,
+        current_reply_markup:markup,payment_options:options,credit_payment:credit,telegram_credit_ui:{
+          balance,topup_url:url,insufficient_callback_data:credit.callback_data,insufficient_sku:plan!.sku}};
+    }
+    if (surface!=='photo' && surface!=='daily_photos' && surface!=='subscription' && surface!=='daily_messages') return stale();
+    const subscription=payload.subscription_tier==='base'||payload.subscription_tier==='full';
+    const reason=payload.subscription_offer_reason==='subscription_command'||payload.subscription_offer_reason==='daily_turn_limit'
+      ? payload.subscription_offer_reason : undefined;
+    const source=typeof payload.credit_origin_source==='string'?payload.credit_origin_source:base.source;
+    const prepared:MediaCommerceDecisionResponse={...base,target_message_id:panel,panel_message_id:panel,
+      commerce_capabilities_version:1,source,subscription_offer_reason:reason,subscription_offer_id:typeof payload.offer_id==='string'?payload.offer_id:undefined,
+      current_reply_markup:markup,current_uuid:typeof payload.source_photo==='string'?payload.source_photo:null,
+      media_signature:typeof payload.media_signature==='string'?payload.media_signature:null,
+      telegram_credit_ui:{balance,topup_url:url,catalog_currency:'crd'}};
+    const photo=surface==='photo'||surface==='daily_photos';
+    const root:CommerceUi['return_context']={kind:photo?'photo':'subscription',message_id:panel,reply_markup:markup,
+      text:typeof payload.root_text==='string'?payload.root_text:base.panel_text,entities:parseJsonArray(payload.root_entities)??[]};
+    const ctx=photo && config.MEDIA_VIDEO_ENABLED ? await this.loadVideoContext(prepared) : null;
+    const openedFeature:CommerceCapabilitiesV1['selected_purchase'] = !subscription && typeof feature==='string' && feature!=='photo_unlock' && typeof payload.sku==='string'
+      && (payload.purchase_context==='access_only' || payload.purchase_context==='access_and_video')
+      ? {feature_key:feature,sku:payload.sku,purchase_context:payload.purchase_context,payment_options:options} : undefined;
+    const projected=await this.restoredCommerceRoot(prepared,surface,ctx,root,payload,undefined,openedFeature);
+    const caps=projected.commerce_capabilities;
+    const product=caps?.products.find(product=>product.sku===payload.sku && product.feature_key===feature
+      && (product.purchase_context??null)===(payload.purchase_context??null) && (product.purchase_variant??null)===(payload.purchase_variant??null));
+    const credit=product?.credit_payment;
+    if (!caps || !product || !credit || credit.amount!==payload.quoted_crd || credit.amount<=balance) return stale();
+    caps.selected_purchase={feature_key:product.feature_key,sku:product.sku,purchase_context:product.purchase_context,payment_options:options};
+    const offer=await this.sceneOffer(prepared);
+    if (photo && !subscription) {
+      await this.restoreVisiblePanelCheckout(caps,payload,markup,prepared,ctx,offer,feature==='photo_unlock'?'feature':'photo');
+    }
+    if (subscription && source==='commerce_subscriptions') {
+      const embedded=await this.restoreEmbeddedSubscriptionContext(projected,prepared);
+      if (!embedded.commerce_ui?.actions.back) return stale();
+      projected.commerce_ui!.actions.back=embedded.commerce_ui.actions.back;
+    }
+    return {...projected,...answer,operation:subscription && (surface==='subscription'||source==='commerce_subscriptions')
+      ? 'subscription_offer_ready':'video_ui_ready',offer_message_id:panel,offer_reused:true,
+      telegram_credit_ui:{...projected.telegram_credit_ui,balance,topup_url:url,catalog_currency:'crd',
+        insufficient_callback_data:credit.callback_data,insufficient_sku:product.sku}};
   }
 
   private async commerceCallback(base:MediaCommerceDecisionResponse, payload:Record<string,unknown>, action:string, input:MediaCommerceDecisionRequest) {
@@ -861,6 +1111,9 @@ base={
   ...base,
   target_message_id:messageId,
   telegram_chat_id:sender??base.telegram_chat_id,
+  ...(typeof payload.subscription_offer_id==='string'?{subscription_offer_id:payload.subscription_offer_id}:{}),
+  ...(payload.subscription_offer_reason==='subscription_command'||payload.subscription_offer_reason==='daily_turn_limit'?
+    {subscription_offer_reason:payload.subscription_offer_reason}:{}),
   selected_payment_source:selectedSource??base.selected_payment_source,
   payment_source_toggle_tokens:toggleTokens??base.payment_source_toggle_tokens
 };
@@ -923,7 +1176,8 @@ base={
       if(needsProjection){
         const projected=await this.commerceRoot({...prepared,source:'commerce_subscriptions',target_message_id:messageId,
           panel_message_id:messageId,panel_text:root.text??null,panel_entities_json:root.entities??[],
-          current_reply_markup:root.reply_markup,message_kind:base.message_kind},surface,ctx,root,[],projectionOffer);
+          current_reply_markup:root.reply_markup,message_kind:base.message_kind,current_uuid:uuid,media_signature:snap.media_signature},
+          surface,ctx,root,[],projectionOffer,undefined,{mediaOrigin:{...snap,target_message_id:messageId,scene_session_id:base.scene_session_id}});
         decorated.commerce_capabilities=projected.commerce_capabilities;
       }
       const selectedSku=typeof payload.selected_sku==='string'?payload.selected_sku:null;
@@ -971,14 +1225,20 @@ base={
       const ui:CommerceUi={surface,step:'payment',products:[product],actions:{back:back.token},payment_options:options,return_context:root};
       const result={...base,operation:'video_ui_ready' as const,commerce_ui:ui,reason:'commerce_payment'};
       if(base.commerce_capabilities_version!==1)return result;
-      const projected=await this.restoredCommerceRoot(base,surface,ctx,root,snap);
+      const projected=await this.restoredCommerceRoot(base,surface,ctx,root,{...snap,open_feature_checkout:payload.open_feature_checkout});
       const capabilities=projected.commerce_capabilities;
       if(capabilities)capabilities.selected_purchase={feature_key:product.feature_key,sku:product.sku,
         purchase_variant:product.purchase_variant,payment_options:options};
-      return {...result,...(capabilities?{commerce_capabilities:capabilities}:{})};
+      if (action === 'commerce_photo_pay') {
+        await this.restoreVisiblePanelCheckout(capabilities, payload, currentReplyMarkup, base, ctx, offer, 'feature');
+      }
+      return {...result,telegram_credit_ui:projected.telegram_credit_ui,...(capabilities?{commerce_capabilities:capabilities}:{})};
     }
     if(stage==='root'){
       const restored=await this.restoredCommerceRoot(base,surface,ctx,root,snap,offer);
+      if (action === 'commerce_ui_refresh' || (action === 'commerce_back' && payload.from_subscriptions === true)) {
+        await this.restoreVisiblePanelCheckout(restored.commerce_capabilities, payload, rootReplyMarkup, base, ctx, offer, 'photo');
+      }
       return {...restored,operation:'video_ui_ready' as const,reason:'commerce_root'};
     }
     if(stage!=='scene'&&stage!=='video')return stale();
@@ -1075,15 +1335,15 @@ base={
     const result={...base,operation:'video_ui_ready' as const,commerce_ui:ui,reason:'commerce_'+ui.step,
       ...(action==='commerce_scene'?{ui_intent:'chat' as const}:{})};
     if(base.commerce_capabilities_version!==1)return result;
-    const projected=await this.restoredCommerceRoot(base,surface,ctx,root,snap,action==='commerce_pay'?undefined:offer);
+    const selected=action==='commerce_pay' ? ui.products.find(item=>item.callback_data===base.callback_data) : undefined;
+    const openedFeature:CommerceCapabilitiesV1['selected_purchase']=selected ? {feature_key:selected.feature_key,sku:selected.sku,
+      purchase_variant:selected.purchase_variant, purchase_context:stage==='video'?'access_and_video':'access_only',
+      payment_options:ui.payment_options??[]} : undefined;
+    const projected=await this.restoredCommerceRoot(base,surface,ctx,root,snap,action==='commerce_pay'?undefined:offer,openedFeature);
     const capabilities=projected.commerce_capabilities;
-    if(capabilities&&action==='commerce_pay'){
-      const selected=ui.products.find(item=>item.callback_data===base.callback_data);
-      if(selected)capabilities.selected_purchase={feature_key:selected.feature_key,sku:selected.sku,
-        purchase_variant:selected.purchase_variant,
-        purchase_context:stage==='video'?'access_and_video':'access_only',payment_options:ui.payment_options??[]};
-    }
-    return {...result,...(capabilities?{commerce_capabilities:capabilities}:{})};
+    if(capabilities && openedFeature) capabilities.selected_purchase=openedFeature;
+    await this.restoreVisiblePanelCheckout(capabilities, payload, currentReplyMarkup, base, ctx, offer, 'photo');
+    return {...result,telegram_credit_ui:projected.telegram_credit_ui,...(capabilities?{commerce_capabilities:capabilities}:{})};
   }
 
   private async allowRootButtons(root:CommerceUi['return_context'], receipts:unknown[],base:MediaCommerceDecisionResponse) {
@@ -1100,7 +1360,8 @@ base={
       if(!stored?.found || stored.status!=='active' || isExpired(stored.expires_at) || Number(stored.chat_id)!==base.chat_id ||
         (stored.scene_session_id && stored.scene_session_id!==base.scene_session_id) ||
         (stored.payload_json?.target_message_id != null && Number(stored.payload_json.target_message_id)!==root.message_id) ||
-        ['video_request','video_pass_options','commerce_scene','commerce_pay','commerce_back','commerce_account_pay','commerce_photo_pay','commerce_subscriptions','commerce_ui_refresh'].includes(stored.action_kind??''))continue;
+        ['video_request','video_pass_options','commerce_scene','commerce_pay','commerce_back','commerce_account_pay','commerce_photo_pay',
+          'commerce_subscriptions','commerce_ui_refresh','commerce_credit_pay','subscription_payment_source_toggle'].includes(stored.action_kind??''))continue;
       if(stored.action_kind==='free_scene_unlock'){
         if(freeSceneUnlockAvailable===undefined)
           freeSceneUnlockAvailable=Number((await this.repository.loadFreeCredits(base.chat_id!))?.free_scene_unlocks)>0;
@@ -1275,12 +1536,22 @@ base={
     action: string, input: MediaCommerceDecisionRequest): Promise<MediaCommerceDecisionResponse> {
     const id = typeof payload.delivery_id === 'string' ? payload.delivery_id : null;
     if (!id) return {...base, operation:'noop', reason:'video_delivery_required'};
-    const delivery = await this.videos.getDelivery(id);
+    let delivery = await this.videos.getDelivery(id);
     const callback = parseJsonObject(parseJsonObject(input.raw_update)?.callback_query);
     const message = parseJsonObject(callback?.message);
     const sender = normalizePositiveInteger(parseJsonObject(callback?.from)?.id ?? input.source_user_id ?? input.telegram_chat_id);
     const panel = normalizePositiveInteger(message?.message_id ?? input.inbound_message_id);
     const transport = normalizePositiveInteger(parseJsonObject(message?.chat)?.id ?? input.telegram_chat_id);
+    if (delivery && base.chat_id && panel && base.target_message_id===panel) {
+      const evidence=visibleVideoNavigation(input,base.chat_id,panel);
+      // An arrow may point to a different, previously delivered clip. In that
+      // case the center button attests the current clip before navigation moves away.
+      if (evidence && (delivery.status==='uncertain' || delivery.status==='sending' ||
+          payload.video_panel_video_callback_data!==evidence.center)) {
+        const confirmed=await this.videos.confirmVisibleCreditVideo(base.chat_id,evidence.sender,panel,evidence.pressed,evidence.center);
+        if (confirmed?.delivery_id===id) delivery=confirmed;
+      }
+    }
     if (!delivery || delivery.source !== 'telegram' || delivery.status !== 'delivered' ||
       delivery.telegram_message_id !== delivery.photo_message_id ||
       delivery.chat_id !== base.chat_id || (input.chat_id != null && delivery.chat_id !== input.chat_id) ||
@@ -1637,7 +1908,7 @@ base={
       );
     }
     const stars = buildPhotoInvoiceInput({
-        token: `photo-unlock-click:${input.token}`,
+        token: photoClickInvoiceToken(input.token),
         chat_id: input.chat_id,
         scene_session_id: input.scene_session_id,
         turn_no: input.turn_no,
@@ -1668,7 +1939,7 @@ base={
           requested_action: input.requested_action,
           panel_text: input.panel_text,
           panel_entities_json: input.panel_entities_json,
-          idempotency_key: `photo-unlock-click:${input.token}`,
+          idempotency_key: photoClickInvoiceToken(input.token),
           original_amount_xtr: plan.original_amount_xtr,
           original_amount_rub: plan.original_amount_rub,
           promo_key: plan.promo_key,
@@ -2032,6 +2303,88 @@ base={
 };
 }
 
+  private async creditAccessReceipt(response: MediaCommerceDecisionResponse,payload: Record<string,unknown>) {
+    const subscription=response.operation==='subscription_activated' && payload.credit_origin_source==='commerce_subscriptions';
+    const pass=response.operation==='video_pass_activated' && payload.purchase_context==='access_only' && payload.video_id==null;
+    const origin=parseJsonObject(payload.commerce_origin);
+    if ((!subscription && !pass) || !origin || (origin.surface!=='photo' && origin.surface!=='daily_photos')
+      || Number(origin.target_message_id)!==response.target_message_id || origin.scene_session_id!==response.scene_session_id) return response;
+    const photo:MediaCommerceDecisionResponse={...response,source:'telegram',ui_origin:'media_panel',ui_intent:null,
+      message_kind:'caption',commerce_capabilities_version:1,
+      current_uuid:typeof origin.source_photo==='string'?origin.source_photo:null,
+      media_signature:typeof origin.media_signature==='string'?origin.media_signature:null,
+      text:subscription?getMediaUxCopy().commerce_ui?.subscription_activated:response.text};
+    const ctx=config.MEDIA_VIDEO_ENABLED?await this.loadVideoContext(photo):null;
+    const moved=ctx?.panel_photo_uuid && ctx.panel_photo_uuid!==photo.current_uuid;
+    const root:CommerceUi['return_context']={kind:'photo',message_id:response.target_message_id!,
+      text:typeof origin.root_text==='string'?origin.root_text:null,entities:parseJsonArray(origin.root_entities)??[],
+      reply_markup:moved?ctx.current_reply_markup:origin.root_markup};
+    // A delayed receipt can follow navigation. Only authorize controls from the
+    // current panel in that case, and do not restore the previous paid PHOTO.
+    const snapshot={...origin,root_receipts:[],scene_token:null,photo_token:moved?null:origin.photo_token,
+      source_photo:ctx?.panel_photo_uuid??photo.current_uuid};
+    return this.restoredCommerceRoot({...photo,current_uuid:snapshot.source_photo,
+      media_signature:ctx?.panel_media_signature??photo.media_signature},origin.surface,ctx,root,snapshot);
+  }
+
+  private async resumeCreditPurchase(ref: TelegramCreditReference, base: MediaCommerceDecisionResponse): Promise<MediaCommerceDecisionResponse> {
+    const claimed = await this.creditDelivery.claim(ref);
+    if (!claimed) return {...base, operation:'noop', reason:'credit_delivery_already_claimed'};
+    const { invoice, lease } = claimed;
+    const payload = invoice.payload_json ?? {};
+    const { action } = resolveInvoiceActionResult(payload,invoice.action_kind);
+    if (!action) throw new Error('telegram_credit_quote_invalid');
+    const original = {...base, chat_id:ref.chat_id, telegram_chat_id:ref.telegram_chat_id, target_message_id:ref.target_message_id,
+      scene_session_id:invoice.scene_session_id, turn_no:invoice.turn_no, payment_token:ref.payment_token,
+      message_kind: (payload.message_kind === 'caption' || payload.source_photo ? 'caption' : base.message_kind ?? 'text') as 'caption'|'text'};
+    let response = claimed.projection;
+    // A committed token or video receipt can survive a lost response from the Workflow.
+    // Photo or skip becomes fulfilled only after Telegram returns its message ID.
+    if (invoice.status === 'fulfilled' && (action.payment_kind === 'photo' || action.feature_key === 'fast_scene_skip')) {
+      await this.creditDelivery.acknowledge(ref.purchase_id,ref.payment_token,ref.chat_id,lease);
+      return {...original,operation:'noop',reason:'credit_delivery_confirmed'};
+    }
+    if (response?.delivery_id) {
+      const delivery = await this.videos.getDelivery(response.delivery_id);
+      if (delivery?.status === 'delivered' && delivery.payment_token === ref.payment_token) {
+        await this.creditDelivery.acknowledge(ref.purchase_id,ref.payment_token,ref.chat_id,lease);
+        return {...original,operation:'noop',reason:'credit_delivery_confirmed'};
+      }
+    }
+    if (!response) {
+      if (invoice.status === 'fulfilled' && action.payment_kind === 'subscription') {
+        response = {...original, operation:'subscription_activated',reason:'subscription_activated',payment_kind:'subscription',
+          subscription_days:action.subscription_days,subscription_sku:action.subscription_sku ?? invoice.sku};
+      } else if (invoice.status === 'fulfilled' && (action.feature_key === 'video_unlock' || payload.video_id)) {
+        if (!await this.creditDelivery.acknowledge(ref.purchase_id,ref.payment_token,ref.chat_id,lease)) {
+          throw new Error('credit_video_receipt_unconfirmed');
+        }
+        return {...original,operation:'noop',reason:'credit_delivery_confirmed'};
+      } else if (invoice.status === 'fulfilled' && action.feature_key === 'video_pass') {
+        response = {...original,operation:'video_pass_activated',feature_key:'video_pass',reason:'video_pass_activated',
+          text:getMediaUxCopy().video?.pass_activated};
+      } else {
+        const fulfill = paidInvoiceFulfillment(this.repository,this.videos,this.applyMediaActionDecision.bind(this),
+          this.loadVideoContext.bind(this),async(root,receipts,b)=>{await this.allowRootButtons(root,receipts,b);},this.commerceRoot.bind(this),original);
+        response = await fulfill(invoice,payload,action);
+      }
+      if (response.operation === 'video_payment_review_required' ||
+          (response.operation === 'noop' && ['scene_not_active','already_active','invoice_invalid','video_access_required','paid_subscription_requires_review'].includes(response.reason ?? ''))) {
+        await this.creditDelivery.review(ref,lease,response.reason ?? 'paid_requires_review');
+        return response;
+      }
+      if (response.reason==='video_delivery_delivered') {
+        if (!await this.creditDelivery.acknowledge(ref.purchase_id,ref.payment_token,ref.chat_id,lease)) throw new Error('credit_video_receipt_unconfirmed');
+        return {...original,operation:'noop',reason:'credit_delivery_confirmed'};
+      }
+      if (response.operation === 'noop') return response;
+      response=await this.creditAccessReceipt(response,payload);
+      await this.creditDelivery.remember(ref,lease,response);
+    }
+    return {...response, callback_query_id:base.callback_query_id, telegram_chat_id:ref.telegram_chat_id,
+      telegram_credit_receipt:{purchase_id:ref.purchase_id,lease}};
+  }
+
   private async evaluateCallback(
     input: MediaCommerceDecisionRequest,
   ): Promise<MediaCommerceDecisionResponse> {
@@ -2131,11 +2484,45 @@ base={
         ?{ui_origin:normalizeString(typeof payload.ui_origin === "string" ? payload.ui_origin : null)??base.ui_origin}:{}),
     } satisfies MediaCommerceDecisionResponse;
 
+    if (actionKind === 'commerce_credit_pay' && callbackRow?.found && token && callbackRow.chat_id) {
+      const update = parseJsonObject(input.raw_update);
+      const query = parseJsonObject(update?.callback_query);
+      const message = parseJsonObject(query?.message);
+      const sender = normalizePositiveInteger(parseJsonObject(query?.from)?.id ?? input.source_user_id);
+      const destination = normalizePositiveInteger(parseJsonObject(message?.chat)?.id ?? input.telegram_chat_id);
+      const panel = normalizePositiveInteger(message?.message_id ?? input.inbound_message_id);
+      const stale = {...callbackBase,operation:'noop' as const,callback_valid:false,callback_answer_text:getMediaUxCopy().payment_errors.stale};
+      if (!sender || sender !== destination || !panel || (input.telegram_chat_id && destination !== input.telegram_chat_id) ||
+          (query && query.data !== token) || !this.repository.debitTelegramCredits) return {...stale,reason:'credit_callback_invalid'};
+      let purchase: TelegramCreditReference;
+      try {
+        purchase = await this.repository.debitTelegramCredits({callback_token:token,chat_id:callbackRow.chat_id,telegram_chat_id:sender,target_message_id:panel});
+      } catch (error) {
+        if (error instanceof InsufficientCreditsError) return this.renderCreditInsufficient(callbackBase,payload,input,error.current);
+        if (error instanceof WebError && error.statusCode < 500) return {...stale,reason:error.code};
+        throw error;
+      }
+      return this.resumeCreditPurchase(purchase,{...callbackBase,callback_valid:true,callback_answer_text:'',telegram_chat_id:destination});
+    }
+
     if (!valid || !callbackBase.chat_id) {
       return {
         ...callbackBase,
         operation: "noop",
         reason: valid ? "chat_id_required" : "callback_invalid",
+      };
+    }
+
+    if (callbackRow?.fulfilled_daily_photo_panel != null) {
+      const panel = callbackRow.fulfilled_daily_photo_panel;
+      const inboundPanel = normalizePositiveInteger(input.inbound_message_id);
+      const samePanel = callbackBase.target_message_id === panel && (inboundPanel == null || inboundPanel === panel);
+      return {
+        ...callbackBase,
+        operation: "noop",
+        callback_valid: samePanel,
+        callback_answer_text: samePanel ? "" : getMediaUxCopy().payment_errors.stale,
+        reason: samePanel ? "already_fulfilled" : "callback_invalid",
       };
     }
 
@@ -2351,6 +2738,23 @@ base={
       .map((row) => buildPaymentOption(row))
       .sort((left, right) => getSourceSortOrder(left.source) - getSourceSortOrder(right.source));
 
+    let credit:CommerceProduct['credit_payment'];
+    if (featureKey==='fast_scene_skip' && base.commerce_capabilities_version===1) {
+      const plan=resolveActionPlanByFeatureKey('fast_scene_skip');
+      if (plan?.amount_crd && sceneSessionId) {
+        const offer=await this.sceneOffer({...base,scene_session_id:sceneSessionId});
+        const existing=readyRows.find(row=>row.sku===plan.sku && row.payment_source==='stars');
+        const target=base.target_message_id??base.inbound_message_id;
+        const rows:InteractionTokenRow[]=[];
+        if (existing && target && offer.scene_session_id===sceneSessionId) {
+          credit=this.issueCreditPayment({...base,scene_session_id:sceneSessionId,target_message_id:target},plan,
+            {...existing.payload_json,feature_key:'fast_scene_skip',surface:'feature_offer',target_message_id:target,
+              current_uuid:base.current_uuid??null,media_signature:base.media_signature??null,user_id:offer.user_id,
+              parent_offer_token:base.callback_data,existing_stars_tokens:[existing.token]},rows);
+          if (rows.length) await this.repository.upsertCallbackTokens(rows);
+        }
+      }
+    }
     let ui:CommerceUi|undefined;
     if(featureKey==='photo_unlock'||featureKey==='scene_unlock'){
       const photo=featureKey==='photo_unlock'||!!base.media_signature;
@@ -2368,7 +2772,7 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
         payment_options:paymentOptions,return_context:root};
     }
     return {
-      ...base,commerce_ui:ui,
+      ...base,commerce_ui:ui,...(credit?{credit_payment:credit}:{}),
       operation: "feature_payment_options_revealed",
       callback_valid: true,
       callback_answer_text: "",
@@ -2513,6 +2917,11 @@ if (sceneEntryRows.length) {
       operation: "subscription_offer_ready",
       callback_valid: true,
       callback_answer_text: "",
+      ...(offerId ? {subscription_offer_id:offerId} : {}),
+      ...(payload.subscription_offer_reason==='subscription_command'||payload.subscription_offer_reason==='daily_turn_limit'
+        ? {subscription_offer_reason:payload.subscription_offer_reason} : {}),
+      ...(payload.credit_catalog_currency==='crd'||payload.credit_catalog_currency==='stars'
+        ? {telegram_credit_ui:{catalog_currency:payload.credit_catalog_currency}} : {}),
       selected_payment_source: effectivePaymentSource,
 subscription_offer_items: offerItems,
 subscription_invoice_tokens: readyRows.map(row=>row.token),
@@ -2528,7 +2937,7 @@ token_rows_prepared: sceneEntryRows.length,
       payment_ui: buildPaymentUiCopy(),
       reason: "subscription_payment_source_toggled",
     };
-    return this.restoreEmbeddedSubscriptionContext(result, base);
+    return this.restoreEmbeddedSubscriptionContext(result, base, !!result.telegram_credit_ui?.catalog_currency);
   }
 
   /**
@@ -2539,6 +2948,7 @@ token_rows_prepared: sceneEntryRows.length,
   private async restoreEmbeddedSubscriptionContext(
     result: MediaCommerceDecisionResponse,
     base: MediaCommerceDecisionResponse,
+    projectCreditCatalog=false,
   ): Promise<MediaCommerceDecisionResponse> {
     if (
       base.commerce_capabilities_version !== 1
@@ -2636,12 +3046,19 @@ token_rows_prepared: sceneEntryRows.length,
         reply_markup: base.current_reply_markup ?? null,
       },
     };
-    return {
+    const restored:MediaCommerceDecisionResponse = {
       ...result,
       source: "commerce_subscriptions",
       commerce_ui: ui,
       commerce_capabilities: capabilities,
     };
+    if (!projectCreditCatalog) return restored;
+    const rebuilt=await this.commerceRoot({...restored,
+      current_uuid:typeof back.payload.source_photo==='string'?back.payload.source_photo:restored.current_uuid,
+      media_signature:typeof back.payload.media_signature==='string'?back.payload.media_signature:restored.media_signature},
+      ui.surface,undefined,ui.return_context,[],undefined,undefined,{mediaOrigin:back.payload});
+    if (rebuilt.commerce_ui) rebuilt.commerce_ui.actions.back=back.token;
+    return rebuilt;
   }
 
   private async evaluateFreeFastSceneSkipCallback(
@@ -3388,6 +3805,7 @@ token_rows_prepared: sceneEntryRows.length,
       turns_today: turnsToday,
       turn_limit_reset_text: turnLimitResetText,
       token_rows: tokenRows,
+      subscription_offer_id:offerId,
       token_rows_prepared: tokenRows.length,
       token_rows_inserted: tokenRowsInserted,
       text: offerText,
@@ -3491,7 +3909,8 @@ token_rows_prepared: sceneEntryRows.length,
       .map((token) => normalizeString(token))
       .filter((token): token is string => token != null);
 
-    if (!chatId || !offerMessageId || tokens.length === 0) {
+    const credits=input.subscription_credit_tokens??[];
+    if (!chatId || !offerMessageId || !(tokens.length || credits.length)) {
       return { ...base, reason: "finalize_subscription_offer_input_invalid" };
     }
 
@@ -3502,11 +3921,9 @@ token_rows_prepared: sceneEntryRows.length,
         input_is_array: Array.isArray(tokens),
         input_length: tokens.length,
       },
-      () => this.repository.storeSubscriptionOfferMessageId(
-        tokens,
-        chatId,
-        offerMessageId,
-      ),
+      () => tokens.length
+        ? this.repository.storeSubscriptionOfferMessageId(tokens,chatId,offerMessageId)
+        : this.repository.storeSubscriptionOfferMessageId(credits,chatId,offerMessageId,'credit'),
     );
     const abTest = parseJsonObject(input.ab_test) ?? {};
     const abTestKey = normalizeString(

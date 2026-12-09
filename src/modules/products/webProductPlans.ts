@@ -7,12 +7,12 @@ import type {VideoCommerceRepository} from '../media/videoRepository.js';
 import {applySubscriptionPlanOverrides,applySceneUnlockOverride} from './planOverrides.js';
 import {resolveSubscriptionPlans,resolveActionPlanByFeatureKey,resolvePhotoPlanBySku,resolveVideoPassPlan} from './plans.js';
 
-export async function resolveWebProductPlans(repository:MediaRepository,videos:VideoCommerceRepository,chatId:number|null):Promise<WebProductPlan[]> {
+export async function resolveWebProductPlans(repository:MediaRepository,videos:VideoCommerceRepository,chatId:number|null,channel:'web'|'telegram'='web'):Promise<WebProductPlan[]> {
     const selection = chatId == null ? null : await resolveAbTestSelection(repository, chatId, 'subscription_offer');
     const params = selection?.params ?? {};
     const subscriptions = applySubscriptionPlanOverrides(resolveSubscriptionPlans(), params);
     const offer = config.MEDIA_VIDEO_ENABLED && chatId != null
-      ? await videos.passOfferContext(chatId, null, 'web') : null;
+      ? await videos.passOfferContext(chatId, null, channel) : null;
     const scene = offer ?? (chatId!=null && config.MEDIA_ACTION_PLANS_JSON.some(p=>p.feature_key==='scene_unlock')
       ? await repository.loadSceneAccessStatus({chat_id:chatId,scene_session_id:null}) : null);
     const pass = offer?.available && !hasVideoAccess(offer)

@@ -209,6 +209,7 @@ export function toPaidInvoiceToken(
     scene_session_id: normalizeString(row.scene_session_id),
     turn_no: normalizeNonNegativeInteger(row.turn_no),
     payload_json: parseStrictJsonObject(row.payload_json, "toPaidInvoiceToken"),
+    ...(row.failure_reason ? {failure_reason:row.failure_reason} : {}),
     status,
     action_kind: normalizeString(row.action_kind),
     sku: normalizeString(row.sku),

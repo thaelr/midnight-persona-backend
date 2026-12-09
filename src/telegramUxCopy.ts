@@ -85,6 +85,8 @@ export const telegramUxCopySchema = z.object({
     back_button: textSchema,
     vote_button: textSchema,
     vote_url: z.string().url().optional(),
+    web_button: textSchema.optional(),
+    web_url: z.string().url().optional(),
     resume_with_name: textSchema.optional(),
     resume_without_name: textSchema.optional(),
     characters: z.record(z.string().min(1), z.object({
@@ -114,6 +116,9 @@ export const telegramUxCopySchema = z.object({
     video:textSchema, scene_photo:textSchema, scene_subscription:textSchema, back:textSchema,
     scene_unlock:textSchema, video_pass:textSchema, scene_unlock_upgrade:textSchema, video_unlock:textSchema,
     free_scene_unlock:textSchema, free:textSchema.optional(),
+    subscription_pay_crd:textSchema.optional(), credit_topup:textSchema.optional(),
+    credit_insufficient:textSchema.optional(), credit_balance:textSchema.optional(),
+    subscription_activated:textSchema.optional(),
     continue_on_web:textSchema.optional(), daily_messages_with_web:textSchema.optional(), daily_messages_with_web_unlock:textSchema.optional(),
   }).passthrough().optional(),
   video: z.object({

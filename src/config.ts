@@ -295,6 +295,7 @@ const rawEnvSchema = z.object({
   MEDIA_VIDEO_ENABLED: z.enum(['true', 'false']).default('false').transform(value => value === 'true'),
   SUPABASE_PUBLISHABLE_KEY: z.string().trim().optional(),
   WEB_N8N_WEBHOOK_URL: z.string().trim().optional(),
+  TELEGRAM_COMMERCE_RECOVERY_URL: z.string().url().optional(),
   WEB_N8N_WEBHOOK_SECRET: z.string().trim().optional(),
   WEB_DELIVERY_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(15_000),
   WEB_DELIVERY_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),

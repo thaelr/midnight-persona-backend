@@ -147,13 +147,17 @@ export interface InvoiceTokenPayload extends Record<string, unknown> {
 }
 
 export type CommerceSurface = 'photo'|'daily_photos'|'subscription'|'daily_messages';
+export type TelegramCreditPayment = {source:'crd'; currency:'CRD'; amount:number; original_amount?:number|null; callback_data:string};
+export type TelegramCreditUi = {balance?:number; topup_url?:string; command?:boolean; catalog_currency?:'stars'|'crd';
+  catalog_toggles?:Partial<Record<'stars'|'crd',string>>; insufficient_callback_data?:string; insufficient_sku?:string};
 export type CommerceProduct = {
+  credit_payment?: TelegramCreditPayment;
   feature_key:string; sku:string; purchase_variant?:string; duration_days?:number; valid_until?:string|null;
   subscription_tier?:'base'|'full'; subscription_change?:'upgrade'; upgrade_base_sku?:string;
   upgrade_discount_percent?:number; promo_key?:string|null;
   prices?: Array<Pick<MediaPaymentOption, 'source'|'amount'|'currency'|'original_amount'|'discount_percent'>>;
   gift_available?: boolean;
-label_key:string; label?:string; amount:number; original_amount?:number|null; currency:'XTR'|'RUB'; callback_data?:string; title:string; description:string;};
+label_key:string; label?:string; amount:number; original_amount?:number|null; currency:'XTR'|'RUB'|'CRD'; callback_data?:string; title:string; description:string;};
 export type CommerceUi = {
   web_continuation?:{url:string;button_text:string;text:string};
   surface:CommerceSurface; step:'root'|'scene'|'video'|'payment'; products:CommerceProduct[]; actions:{video?:string;scene?:string;subscriptions?:string;back?:string;bonus_scene?:string;bonus_photo?:string};
@@ -171,9 +175,18 @@ export type CommerceCapabilitiesV1 = {
   products:Array<CommerceProduct&{purchase_context?:'access_only'|'access_and_video';payment_options?:MediaPaymentOption[]}>;
   selected_purchase?:{feature_key:string;sku:string;purchase_variant?:string;
     purchase_context?:'access_only'|'access_and_video';payment_options:MediaPaymentOption[]};
+  /** Already open in CHAT/VIDEO when PHOTO is opened on the same message. */
+  retained_feature_purchase?: CommerceCapabilitiesV1['selected_purchase'];
+  /** PHOTO options on the current product were open on this same message. */
+  photo_checkout_open?: true;
 };
 
 export interface MediaCommerceDecisionResponse {
+  subscription_offer_id?: string;
+  subscription_credit_tokens?: string[];
+  credit_payment?: TelegramCreditPayment;
+  telegram_credit_ui?: TelegramCreditUi;
+  telegram_credit_receipt?: { purchase_id: string; lease: string };
   commerce_ui?:CommerceUi;
   commerce_capabilities?:CommerceCapabilitiesV1;
   commerce_capabilities_version?:1;
@@ -347,6 +360,7 @@ export interface FreeCredits {
 }
 
 export interface LoadedCallbackToken {
+  fulfilled_daily_photo_panel?: number;
   requested_token: string | null;
   token: string | null;
   kind: string | null;
@@ -469,6 +483,7 @@ export interface LoadedInvoiceToken {
 }
 
 export interface PaidInvoiceToken {
+  failure_reason?: string | null;
   token: string;
   kind: string | null;
   chat_id: number;
@@ -478,9 +493,9 @@ export interface PaidInvoiceToken {
   status: string;
   action_kind: string | null;
   sku: string | null;
-  payment_source?: PaymentSource | null;
+  payment_source?: PaymentSource | 'credits' | null;
   amount?: number | null;
-  currency?: PaymentCurrency | null;
+  currency?: PaymentCurrency | 'CRD' | null;
   checkout_url?: string | null;
   external_payment_id?: string | null;
   amount_xtr: number | null;

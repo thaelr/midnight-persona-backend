@@ -12,6 +12,7 @@ import { MediaEventRepository } from '../modules/media/mediaEventRepository.js';
 import { MediaPaymentRepository } from '../modules/commerce/paymentRepository.js';
 import type { ActivateSubscriptionInput, ActivateSceneAccessInput, FinalizeFreePhotoUnlockInput, LoadMediaContextInput, LoadOfferStatsInput, MediaCatalogPhoto, MarkInvoicePaidInput, QueryClient, RecordAbTestDeliveredInput, RecordSbpProviderEventInput, SceneAccessStatus, SceneAccessStatusInput, SbpCheckoutCreationClaim, StorePanelInput, StorePhotoEventInput, StorePrecheckoutResultInput, UpsertInvoiceTokenBatchInput, UpsertInvoiceTokenInput } from '../mediaCommerceRepository/shared.js';
 import { MediaInteractionTokenRepository } from '../modules/commerce/tokenRepository.js';
+import { debitTelegramCredits, getTelegramCreditState, pendingTelegramCreditFulfillments, type TelegramCreditIntent } from '../modules/commerce/telegramCreditPurchase.js';
 
 export class MediaCommerceRepository {
   private readonly query: QueryClient;
@@ -40,6 +41,24 @@ export class MediaCommerceRepository {
 
   async loadOfferStats(input: LoadOfferStatsInput): Promise<MediaOfferStats> {
     return this.catalogRepository.loadOfferStats(input);
+  }
+
+  getTelegramCreditState(chatId: number, telegramId: number) {
+    return getTelegramCreditState(this.query, chatId, telegramId);
+  }
+
+  debitTelegramCredits(input: TelegramCreditIntent) {
+    return debitTelegramCredits(this.query, input);
+  }
+
+  async hasCompetingCreditPayment(token: string): Promise<boolean> {
+    const [row] = await this.query<{ conflict: boolean }[]>`
+      SELECT app_private.competing_credit_payment(${token}::text) AS conflict`;
+    return row?.conflict === true;
+  }
+
+  pendingTelegramCreditFulfillments(limit = 50) {
+    return pendingTelegramCreditFulfillments(this.query, limit);
   }
 
   async getTelegramWebContinuationUrl(chatId: number, userId: string | null): Promise<string | null> {
@@ -260,7 +279,9 @@ export class MediaCommerceRepository {
     tokens: string[],
     chatId: number,
     offerMessageId: number,
+    source: 'invoice' | 'credit' = 'invoice',
   ): Promise<number> {
+    if (source === 'credit') return this.tokenRepository.storeCreditOfferMessageId(tokens,chatId,offerMessageId);
     return this.tokenRepository.storeSubscriptionOfferMessageId(
       tokens,
       chatId,

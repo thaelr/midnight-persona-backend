@@ -40,4 +40,4 @@ export type MediaRepository = Pick<
   | "recordAbTestDelivered"
   | "storeSubscriptionOfferMessageId"
   | "clearActiveSubscriptionOffer"
-> & Partial<Pick<MediaCommerceRepository, "loadAccountLanguage" | "getTelegramWebContinuationUrl">>;
+> & Partial<Pick<MediaCommerceRepository, "loadAccountLanguage" | "getTelegramWebContinuationUrl" | "getTelegramCreditState" | "debitTelegramCredits" | "pendingTelegramCreditFulfillments" | "hasCompetingCreditPayment">>;
