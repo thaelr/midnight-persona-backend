@@ -12,6 +12,7 @@ import { safeErrorCode, safeLogSerializers } from './safeLogging.js';
 import { ChatAccessRepository } from "./application/chatAccessRepository.js";
 import { AccessDecisionService } from "./application/telegramRouterDecision.js";
 import { MediaCommerceRepository } from "./application/mediaCommerceRepository.js";
+import {dispatchTelegramCreditRecovery, startCommerceRecovery} from './modules/commerce/recovery.js';
 import {
   MediaCommerceDecisionService,
   MediaCommerceOperationError,
@@ -165,6 +166,7 @@ export function buildApp(options: BuildAppOptions = {}) {
       {
         characterGalleryOrder: config.TELEGRAM_CHARACTER_GALLERY_ORDER_JSON,
         characterVoteUrl: config.TELEGRAM_CHARACTER_VOTE_URL,
+        webPublicOrigin: config.WEB_PUBLIC_ORIGIN,
       },
     );
 
@@ -553,6 +555,18 @@ export function buildApp(options: BuildAppOptions = {}) {
       features: new WebFeaturesRepository(repository),
     };
   }
+  const recoveryUrl = config.TELEGRAM_COMMERCE_RECOVERY_URL ??
+    (config.WEB_N8N_WEBHOOK_URL ? new URL('telegram-credit-recovery',config.WEB_N8N_WEBHOOK_URL.replace(/\/+$/,'')).href : null);
+  const creditRepository = new MediaCommerceRepository();
+  const recoverTelegram = recoveryUrl ? async () => dispatchTelegramCreditRecovery(
+    await creditRepository.pendingTelegramCreditFulfillments(20), recoveryUrl, config.INTERNAL_API_KEY_HEADER, config.INTERNAL_API_KEY,
+  ) : undefined;
+  const recoveryError = () => app.log.error('Commerce recovery temporarily unavailable');
+  if (recoverTelegram && !web?.commerce) {
+    let stop: (()=>Promise<void>) | undefined;
+    app.addHook('onReady',async()=>{stop=startCommerceRecovery(recoverTelegram,recoveryError);});
+    app.addHook('onClose',async()=>{await stop?.();});
+  }
   if (web) {
     registerWebCors(app, config.WEB_ALLOWED_ORIGINS);
     registerWebRoutes(app, {
@@ -568,7 +582,7 @@ export function buildApp(options: BuildAppOptions = {}) {
       registerWebCommerceRoutes(app, { ...web, commerce: web.commerce });
       registerWebEngineRoutes(app,new WebEngineBridge(web.commerce));
       const commerce=web.commerce;
-      app.addHook('onReady',async()=>{commerce.start();});
+      app.addHook('onReady',async()=>{commerce.start(recoverTelegram,recoveryError);});
       app.addHook('onClose',async()=>{await commerce.stop();});
     }
     const worker = web.deliveryWorker;

@@ -17,6 +17,7 @@ export type LanguageOption = {
 export type TelegramRuntimeSettings = {
   characterGalleryOrder: number[];
   characterVoteUrl: string;
+  webPublicOrigin?: string;
 };
 
 export type PaymentChannel = "telegram" | "web";
@@ -177,6 +178,8 @@ export class LocalizationService {
     // import contains fields with the same shape.
     localized.character_gallery.order = [...this.telegramRuntimeSettings.characterGalleryOrder];
     localized.character_gallery.vote_url = this.telegramRuntimeSettings.characterVoteUrl;
+    localized.character_gallery.web_url = this.telegramRuntimeSettings.webPublicOrigin
+      ? new URL('/#characters', this.telegramRuntimeSettings.webPublicOrigin).href : undefined;
 
     return localized;
   }

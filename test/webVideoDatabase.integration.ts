@@ -813,6 +813,13 @@ test('Web video and Full use the real local PostgreSQL Commerce ledger',async(t)
   const [receipt]=await db`SELECT t.status,s.scene_access_active FROM public.interaction_tokens t
     CROSS JOIN LATERAL app_private.scene_entitlements(t.chat_id,t.scene_session_id) s WHERE t.token=${pending!.payment_token}`;
   assert.equal(receipt!.status,'paid');assert.ok(receipt!.scene_access_active);
+  const competingStars=randomUUID();
+  await db`INSERT INTO public.interaction_tokens(token,kind,chat_id,scene_session_id,action_kind,payment_source,sku,
+    amount,amount_xtr,currency,status,payload_json)
+    VALUES(${competingStars},'invoice_payload',${o.chatId},${o.scene},'feature_payment','stars','test_video_unlock',
+      10,10,'XTR','invoice_sent',${db.json({feature_key:'video_unlock',video_id:m.vid,user_id:o.userId})})`;
+  const [reservation]=await db`SELECT app_private.competing_credit_payment(${competingStars}) AS reserved`;
+  assert.equal(reservation!.reserved,true);
   fail.mock.restore();
   const recovered=await service.status(o.userId,p.purchase_id);
   assert.ok(recovered.video_delivery_id);assert.equal(recovered.purchase_id,p.purchase_id);

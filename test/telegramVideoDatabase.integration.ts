@@ -240,6 +240,23 @@ test('Telegram video uses actual PostgreSQL payment snapshots and claim protocol
     assert.equal((await view(payOffer)).operation,'noop');
     assert.equal((await pay(f.chatId,token)).reason,'payment_already_fulfilled');
   });
+  await t.test('a visible Telegram video keeps the existing uncertain Stars delivery policy',async()=>{
+    const f=await fixture(),menu=await callback(f);
+    const selected=await service.evaluate({event_type:'callback_query.received',chat_id:f.chatId,telegram_chat_id:f.telegram,
+      inbound_message_id:f.panel,callback_data:menu.commerce_ui!.products.find(p=>p.feature_key==='video_unlock')!.callback_data});
+    const invoice=selected.commerce_ui!.payment_options![0]!.token;
+    const paid=await pay(f.chatId,invoice);assert.ok(paid.delivery_id);
+    await db`UPDATE app_private.video_deliveries SET eligible_at=clock_timestamp()-interval '1 second' WHERE delivery_id=${paid.delivery_id}`;
+    const claim=await service.evaluate({interaction_mode:'claim_video_delivery',delivery_id:paid.delivery_id});
+    assert.ok(claim.claim_token);const nav=claim.panel_navigation_row;assert.ok(nav);
+    assert.equal((await videos.failDelivery(paid.delivery_id,claim.claim_token,'Telegram response lost',false))?.status,'uncertain');
+    const data=nav[1]!.callback_data;
+    const response=await service.evaluate({event_type:'callback_query.received',chat_id:f.chatId,telegram_chat_id:f.telegram,
+      source_user_id:f.telegram,inbound_message_id:f.panel,callback_data:data,raw_update:{callback_query:{id:'observed-stars',
+        from:{id:f.telegram},data,message:{message_id:f.panel,chat:{id:f.telegram,type:'private'},video:{file_id:'fixture-file'},
+          reply_markup:{inline_keyboard:[nav]}}}}});
+    assert.equal(response.operation,'noop');assert.equal((await videos.getDelivery(paid.delivery_id))?.status,'uncertain');
+  });
   await t.test('first photo receipt makes one-video and pass actions available on the original Scene Unlock panel',async()=>{
     const f=await fixture(true);
     const menu=await service.evaluate({interaction_mode:'subscription_offer',idempotency_key:'receipt-menu-'+randomUUID(),chat_id:f.chatId,

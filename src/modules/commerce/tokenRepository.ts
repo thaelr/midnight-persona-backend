@@ -132,11 +132,18 @@ export class MediaInteractionTokenRepository {
     chatId: number | null,
   ): Promise<(LoadedCallbackToken & Partial<LoadedInvoiceToken>) | null> {
     const rows = await this.query<Array<LoadedCallbackToken & Partial<LoadedInvoiceToken>>>`
-      SELECT *
+      SELECT loaded.*, receipt.payload_json->>'panel' AS fulfilled_daily_photo_panel
       FROM public.media_load_interaction_token(
         ${token}::text,
         ${chatId}::bigint
-      )
+      ) AS loaded
+      LEFT JOIN public.interaction_tokens AS receipt
+        ON loaded.kind = 'button_callback'
+        AND loaded.action_kind IN ('photo_request', 'photo_regen')
+        AND receipt.token = 'quota_' || md5(loaded.chat_id::text || ':' || loaded.token)
+        AND receipt.chat_id = loaded.chat_id AND receipt.scene_session_id = loaded.scene_session_id
+        AND receipt.kind = 'button_callback' AND receipt.action_kind = 'daily_photo_reservation'
+        AND receipt.status = 'fulfilled' AND receipt.fulfilled_at IS NOT NULL
     `;
 
     return rows[0] ?? null;
@@ -147,8 +154,10 @@ export class MediaInteractionTokenRepository {
     chatId: number | null,
   ): Promise<LoadedCallbackToken | null> {
     const row = await this.loadInteractionToken(token, chatId);
+    const deliveredPanel = normalizePositiveInteger(row?.fulfilled_daily_photo_panel);
     return row
       ? {
+          ...(deliveredPanel != null ? {fulfilled_daily_photo_panel: deliveredPanel} : {}),
           requested_token: row.requested_token,
           token: row.token,
           kind: row.kind,
@@ -382,6 +391,34 @@ export class MediaInteractionTokenRepository {
         "media_load_stored_invoice_tokens",
       ),
     }));
+  }
+
+  /** A CRD-only catalog has no invoice. Bind the confirmed message to the issued subscription offer. */
+  async storeCreditOfferMessageId(tokens: string[], chatId: number, messageId: number): Promise<number> {
+    const unique = [...new Set(tokens)];
+    if (!unique.length) return 0;
+    const result = await this.query<{chat_id: number}[]>`
+      WITH candidate AS (
+        SELECT t.payload_json->>'offer_id' AS offer_id
+        FROM public.interaction_tokens t
+        WHERE t.chat_id=${chatId} AND t.token=ANY(${unique}::text[])
+          AND t.kind='button_callback' AND t.action_kind='commerce_credit_pay' AND t.status='active'
+          AND (t.expires_at IS NULL OR t.expires_at>now())
+          AND t.payload_json->>'subscription_tier' IN ('base','full')
+          AND t.payload_json->>'surface' IN ('subscription','daily_messages')
+          AND NULLIF(t.payload_json->>'offer_id','') IS NOT NULL
+          AND (t.payload_json->>'target_message_id' IS NULL OR t.payload_json->>'target_message_id'=${String(messageId)})
+      ), offer AS (
+        SELECT min(offer_id) AS offer_id FROM candidate
+        HAVING count(*)=${unique.length} AND count(DISTINCT offer_id)=1
+      )
+      UPDATE public.chat_state AS cs SET active_subscription_offer_id=offer.offer_id,
+        active_subscription_offer_message_id=${messageId}
+      FROM offer WHERE cs.chat_id=${chatId} AND cs.source='telegram'
+        AND (cs.active_subscription_offer_message_id IS NULL OR cs.active_subscription_offer_message_id<=${messageId})
+        AND (cs.active_subscription_offer_id IS DISTINCT FROM offer.offer_id OR cs.active_subscription_offer_message_id=${messageId})
+      RETURNING cs.chat_id`;
+    return result.length;
   }
 
   async storeSubscriptionOfferMessageId(

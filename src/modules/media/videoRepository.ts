@@ -1,5 +1,6 @@
 import { activateVideoPass, activateFullSubscription } from '../access/videoEntitlements.js';
-import { sql } from '../../db.js';
+import { queryRows, sql } from '../../db.js';
+import { TelegramCreditDelivery } from '../commerce/telegramCreditDelivery.js';
 import type { JSONValue } from 'postgres';
 import type { QueryClient } from '../../mediaCommerceRepository/shared.js';
 import type { MediaPaymentOption } from '../../mediaCommerceTypes.js';
@@ -133,6 +134,60 @@ export class VideoCommerceRepository {
       FROM app_private.video_deliveries d JOIN public.chat_state c ON c.chat_id=d.chat_id AND c.user_id=d.user_id
       WHERE d.delivery_id=${id}::uuid`;
     return normalizeDelivery(rows[0]?.value??null);
+  }
+
+  async confirmVisibleCreditVideo(chatId: number, telegramId: number, panel: number, pressed: string, center: string): Promise<VideoDelivery | null> {
+    return this.query.begin(async tx => {
+      const [chat] = await tx<{ user_id: string }[]>`SELECT user_id FROM public.chat_state WHERE chat_id=${chatId} FOR UPDATE`;
+      if (!chat) return null;
+      await tx`SELECT app_private.lock_account_owner(${chat.user_id}::varchar)`;
+      // The middle button is issued for this exact clip. A photo arrow can be
+      // reused by subsequent clips on the same panel and cannot prove delivery alone.
+      const [receipt] = await queryRows(tx, `SELECT d.delivery_id,d.claim_token,d.status,p.purchase_id,t.token,
+          t.payload_json->>'telegram_delivery_lease' AS lease
+        FROM public.interaction_tokens nav
+        JOIN app_private.video_deliveries d ON nav.payload_json->>'delivery_id'=d.delivery_id::text AND nav.chat_id=d.chat_id
+        JOIN public.interaction_tokens clicked ON clicked.token=$4 AND clicked.chat_id=d.chat_id
+        JOIN public.interaction_tokens t ON t.token=d.payment_token AND t.chat_id=d.chat_id
+        JOIN app_private.web_purchases p ON p.payment_token=t.token AND p.chat_id=d.chat_id
+        JOIN public.chat_state c ON c.chat_id=d.chat_id
+        JOIN public.user_identities actor ON actor.provider='telegram' AND actor.external_id=$2::bigint::text
+          AND app_private.account_owner(actor.user_id)=app_private.account_owner(c.user_id)
+        WHERE nav.token=$5 AND nav.kind='button_callback' AND nav.action_kind='video_panel_video'
+          AND nav.payload_json->>'video_panel_video_callback_data'=nav.token
+          AND clicked.kind='button_callback' AND clicked.action_kind IN ('photo_next','video_panel_video','video_panel_requested_photo','video_panel_source_photo')
+          AND clicked.status='active' AND nav.status='active'
+          AND clicked.payload_json->>'target_message_id'=$3::bigint::text AND nav.payload_json->>'target_message_id'=$3::bigint::text
+          AND clicked.payload_json->>'telegram_chat_id'=$2::bigint::text AND nav.payload_json->>'telegram_chat_id'=$2::bigint::text
+          AND d.chat_id=$1 AND d.telegram_chat_id=$2 AND d.photo_message_id=$3 AND d.source='telegram'
+          AND nav.scene_session_id IS NOT DISTINCT FROM d.scene_session_id
+          AND t.scene_session_id IS NOT DISTINCT FROM d.scene_session_id AND p.quote->>'scene_session_id' IS NOT DISTINCT FROM d.scene_session_id
+          AND d.status IN ('sending','uncertain') AND d.claim_token IS NOT NULL
+          AND p.channel='telegram' AND p.provider='credits' AND p.status IN ('paid','fulfillment_pending')
+          AND p.credit_review IS NULL AND p.error_code IS NULL AND p.quote->>'panel_id'=$3::bigint::text
+          AND p.quote->>'telegram_chat_id'=$2::bigint::text AND p.quote->>'video_id'=d.video_id::text
+          AND app_private.account_owner(d.user_id)=app_private.account_owner(p.user_id)
+          AND app_private.account_owner(c.user_id)=app_private.account_owner(p.user_id)
+          AND t.kind='invoice_payload' AND t.payment_source='credits' AND t.currency='CRD' AND t.refunded_at IS NULL
+          AND t.action_kind='feature_payment' AND t.payload_json->>'feature_key' IN ('video_unlock','video_pass')
+          AND t.status IN ('paid','fulfilled') AND t.failure_reason IS NULL AND t.payload_json->>'video_id'=d.video_id::text
+          AND t.payload_json->>'purchase_id'=p.purchase_id::text
+        FOR UPDATE OF d,p`, [chatId,telegramId,panel,pressed,center]);
+      if (!receipt) return null;
+      // Reuse the original sending claim inside this transaction. No sender can
+      // observe the intermediate status or claim another attempt.
+      if (receipt.status==='uncertain') {
+        await tx`UPDATE app_private.video_deliveries SET status='sending',error_code=NULL
+          WHERE delivery_id=${receipt.delivery_id}::uuid AND claim_token=${receipt.claim_token}::uuid`;
+      }
+      const client = tx as unknown as QueryClient;
+      const delivery = await new VideoCommerceRepository(client).completeDelivery(receipt.delivery_id,receipt.claim_token,panel);
+      if (delivery?.status!=='delivered') throw new Error('credit_video_receipt_unconfirmed');
+      if (receipt.lease && !await new TelegramCreditDelivery(client).acknowledge(receipt.purchase_id,receipt.token,chatId,receipt.lease)) {
+        throw new Error('telegram_credit_delivery_lease_lost');
+      }
+      return delivery;
+    });
   }
   async completeDelivery(id: string, claimToken: string, messageId: number | null): Promise<VideoDelivery | null> {
     const rows = await this.query<{ value: VideoDelivery | null }[]>`SELECT public.media_complete_video_delivery(${id}::uuid,${claimToken}::uuid,${messageId}::bigint) AS value`;

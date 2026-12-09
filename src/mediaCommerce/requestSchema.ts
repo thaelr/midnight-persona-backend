@@ -6,6 +6,8 @@ import {
 
 export const mediaCommerceRequestSchema = z.object({
   interaction_mode: z.string().trim().nullable().optional(),
+  credit_purchase_id: z.string().uuid().optional(),
+  credit_delivery_lease: z.string().uuid().optional(),
   event_type: z.string().trim().nullable().optional(),
   chat_id: positiveIntegerInputSchema.nullable().optional(),
   telegram_chat_id: positiveIntegerInputSchema.nullable().optional(),
@@ -85,6 +87,7 @@ export const mediaCommerceRequestSchema = z.object({
     .array(z.string().trim().min(1))
     .nullable()
     .optional(),
+  subscription_credit_tokens: z.array(z.string().regex(/^btn_[0-9a-f]{32}$/u)).max(100).optional(),
   source: z.string().trim().nullable().optional(),
   commerce_capabilities_version: z.literal(1).optional(),
   ui_origin: z.string().trim().min(1).nullable().optional(),

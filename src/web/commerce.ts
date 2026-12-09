@@ -19,10 +19,10 @@ import type { WebProductPlan } from './commerceTypes.js';
 import type { LocalizationService } from '../localization.js';
 import type {WebPhotoPanelAction} from '../modules/media/webPhotoPanels.js';
 
+import {startCommerceRecovery} from '../modules/commerce/recovery.js';
+
 export class WebCommerceService {
- private timer:ReturnType<typeof setTimeout>|null=null;
- private recovering:Promise<void>|null=null;
- private stopped=true;
+ private stopRecovery: (() => Promise<void>) | null = null;
  readonly recoverPending: ()=>ReturnType<typeof recoverPending>;
  readonly notification: (providerId:string,raw:string,signature:string|undefined)=>ReturnType<typeof notification>;
  readonly purchase: (userId:string,input:PurchaseInput,identity?:WebIdentity)=>ReturnType<typeof purchase>;
@@ -160,8 +160,16 @@ export class WebCommerceService {
   await this.consent(userId);
   return this.repository.videos.access(userId,id);
  }
- start(){if(!this.stopped)return;this.stopped=false;const loop=()=>{if(this.stopped)return;this.recovering=this.recoverPending().catch(()=>undefined).finally(()=>{this.recovering=null;if(!this.stopped){this.timer=setTimeout(loop,5000);this.timer.unref();}});};loop();}
- async stop(){this.stopped=true;if(this.timer)clearTimeout(this.timer);this.timer=null;await this.recovering;}
+ start(telegramSweep?:()=>Promise<void>,onError:(error:unknown)=>void=()=>{}) {
+  if (this.stopRecovery) return;
+  this.stopRecovery = startCommerceRecovery(async()=>{
+    const sweeps = [this.recoverPending()];
+    if (telegramSweep) sweeps.push(telegramSweep());
+    const results = await Promise.allSettled(sweeps);
+    for (const result of results) if (result.status==='rejected') onError(result.reason);
+  },onError);
+ }
+ async stop(){await this.stopRecovery?.();this.stopRecovery=null;}
  async unlock(userId:string,code:string,mediaId:string,input:Omit<PurchaseInput,'sku'>,identity?:WebIdentity){
   await this.consent(userId);
   // Explicit purchase retries must recover their original receipt, even after delivery.

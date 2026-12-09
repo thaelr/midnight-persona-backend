@@ -36,11 +36,39 @@ export class MediaPaymentRepository {
       )
     `;
 
-    if (input.expected_action_kind !== 'subscription_payment') return (await claim(this.query))[0] ?? null;
     return this.query.begin(async tx => {
-      const full = await lockFullSubscriptionState(tx, [input.chat_id]);
+      const [chat] = await tx<{ user_id: string }[]>`
+        SELECT user_id FROM public.chat_state WHERE chat_id=${input.chat_id}::bigint FOR UPDATE`;
+      if (!chat) return null;
+      await tx`SELECT app_private.lock_account_owner(${chat.user_id}::varchar)`;
+      const full = input.expected_action_kind === 'subscription_payment'
+        ? await lockFullSubscriptionState(tx, [input.chat_id]) : null;
       const paid = (await claim(tx))[0];
-      if (paid && full.get(input.chat_id) && invoiceSubscriptionTier(paid.payload_json) === 'base') {
+      if (!paid) {
+        if (input.payment_source !== 'stars' || !input.telegram_payment_charge_id || input.payment_currency !== 'XTR') return null;
+        // A rejected precheckout can close the invoice while Telegram is still
+        // delivering a previously confirmed charge. Retain proof for review.
+        const [late] = await tx<PaidInvoiceToken[]>`
+          UPDATE public.interaction_tokens t SET status='paid',paid_at=COALESCE(paid_at,clock_timestamp()),
+            consumed_at=COALESCE(consumed_at,clock_timestamp()),failure_reason='duplicate_payment_requires_review',
+            telegram_payment_charge_id=${input.telegram_payment_charge_id},
+            telegram_provider_payment_charge_id=COALESCE(telegram_provider_payment_charge_id,${input.provider_payment_charge_id??null})
+          WHERE token=${input.token} AND chat_id=${input.chat_id} AND kind='invoice_payload'
+            AND action_kind=${input.expected_action_kind} AND payment_source='stars' AND currency='XTR'
+            AND amount=${input.payment_total_amount??null} AND
+            (status IN ('failed','canceled') OR (status='paid' AND failure_reason='duplicate_payment_requires_review' AND telegram_payment_charge_id=${input.telegram_payment_charge_id}))
+            AND (telegram_payment_charge_id IS NULL OR telegram_payment_charge_id=${input.telegram_payment_charge_id})
+            AND app_private.competing_credit_payment(token)
+            AND NOT EXISTS(SELECT FROM public.interaction_tokens other WHERE other.token<>t.token AND other.telegram_payment_charge_id=${input.telegram_payment_charge_id})
+          RETURNING t.*`;
+        return late ?? null;
+      }
+      const [conflict] = await tx<{ failure_reason: string }[]>`
+        UPDATE public.interaction_tokens SET failure_reason = 'duplicate_payment_requires_review'
+        WHERE token = ${paid.token} AND status = 'paid' AND app_private.competing_credit_payment(token)
+        RETURNING failure_reason`;
+      if (conflict) return { ...paid, failure_reason: conflict.failure_reason };
+      if (full?.get(input.chat_id) && invoiceSubscriptionTier(paid.payload_json) === 'base') {
         // Persist the conflict together with the provider's successful claim, even if fulfillment never starts.
         await tx`UPDATE public.interaction_tokens SET failure_reason = 'paid_subscription_requires_review'
           WHERE token = ${paid.token} AND chat_id = ${paid.chat_id}::bigint AND status = 'paid'

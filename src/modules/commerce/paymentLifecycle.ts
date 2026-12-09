@@ -173,6 +173,9 @@ export async function evaluatePrecheckout(repository: MediaRepository, videos: V
       }
     }
 
+    if (validation.ok && tokenRow?.token && await repository.hasCompetingCreditPayment?.(tokenRow.token)) {
+      validation = {...validation,ok:false,error:getMediaUxCopy().payment_errors.stale,reason:'purchase_pending'};
+    }
     if (tokenRow?.token != null && tokenRow.payment_source === 'stars') {
       const token = tokenRow.token;
       await runRepositoryOperation(
@@ -206,16 +209,18 @@ export async function evaluatePrecheckout(repository: MediaRepository, videos: V
     };
   }
 
-export async function evaluatePaymentSuccess(repository: MediaRepository, videos: VideoCommerceRepository, applyMediaActionDecision: (base: MediaCommerceDecisionResponse, context: MediaContext) => Promise<MediaCommerceDecisionResponse>, loadVideoContext: (base: MediaCommerceDecisionResponse) => Promise<VideoContext>, allowRootButtons: (root: CommerceUi['return_context'], receipts: unknown[], base: MediaCommerceDecisionResponse) => Promise<void>, commerceRoot: (base: MediaCommerceDecisionResponse, surface: CommerceSurface, ctx?: VideoContext | null, returnContext?: CommerceUi['return_context']) => Promise<MediaCommerceDecisionResponse>, input: MediaCommerceDecisionRequest,
-  ): Promise<MediaCommerceDecisionResponse> {
-    const base = buildBaseResponse(input, "payment_success");
-    if (normalizeString(input.event_type) === "payment.chargebacked.received") {
-      return evaluateExternalPaymentChargeback(repository, base, input);
-    }
-    if (normalizeString(input.event_type) === "payment.canceled.received") {
-      return evaluateExternalPaymentCancellation(repository, base, input);
-    }
-    const fulfillPaidInvoice: FulfillPaidInvoice = (paidRow, payload, action) => {
+type ApplyMediaAction = (base: MediaCommerceDecisionResponse, context: MediaContext) => Promise<MediaCommerceDecisionResponse>;
+type LoadVideoContext = (base: MediaCommerceDecisionResponse) => Promise<VideoContext>;
+type AllowRootButtons = (root: CommerceUi['return_context'], receipts: unknown[], base: MediaCommerceDecisionResponse) => Promise<void>;
+type CommerceRoot = (base: MediaCommerceDecisionResponse, surface: CommerceSurface, ctx?: VideoContext | null,
+  returnContext?: CommerceUi['return_context']) => Promise<MediaCommerceDecisionResponse>;
+
+export function paidInvoiceFulfillment(
+  repository: MediaRepository, videos: VideoCommerceRepository, applyMediaActionDecision: ApplyMediaAction,
+  loadVideoContext: LoadVideoContext, allowRootButtons: AllowRootButtons, commerceRoot: CommerceRoot,
+  base: MediaCommerceDecisionResponse,
+): FulfillPaidInvoice {
+    return (paidRow, payload, action) => {
       if (action.payment_kind === 'subscription') {
         return fulfillSubscriptionPayment(repository, videos, base, paidRow, action);
       }
@@ -230,6 +235,20 @@ export async function evaluatePaymentSuccess(repository: MediaRepository, videos
       }
       return Promise.resolve(buildFeatureFulfillmentResponse(base, paidRow, payload, action));
     };
+}
+
+export async function evaluatePaymentSuccess(
+    repository: MediaRepository, videos: VideoCommerceRepository, applyMediaActionDecision: ApplyMediaAction,
+    loadVideoContext: LoadVideoContext, allowRootButtons: AllowRootButtons, commerceRoot: CommerceRoot, input: MediaCommerceDecisionRequest,
+  ): Promise<MediaCommerceDecisionResponse> {
+    const base = buildBaseResponse(input, "payment_success");
+    if (normalizeString(input.event_type) === "payment.chargebacked.received") {
+      return evaluateExternalPaymentChargeback(repository, base, input);
+    }
+    if (normalizeString(input.event_type) === "payment.canceled.received") {
+      return evaluateExternalPaymentCancellation(repository, base, input);
+    }
+    const fulfillPaidInvoice = paidInvoiceFulfillment(repository, videos, applyMediaActionDecision, loadVideoContext, allowRootButtons, commerceRoot, base);
     const inputPaymentSource = normalizePaymentSource(input.payment_source);
     if (
       inputPaymentSource === "sbp"
@@ -344,7 +363,9 @@ export async function evaluatePaymentSuccess(repository: MediaRepository, videos
     let paidRow: PaidInvoiceToken | null = null;
     if (existingStatus === "paid") {
       paidRow = toPaidInvoiceToken(loaded);
-    } else if (existingStatus === "invoice_sent") {
+    } else if (existingStatus === "invoice_sent" ||
+        ((existingStatus === 'failed' || existingStatus === 'canceled') && normalizeString(input.telegram_payment_charge_id) &&
+          await repository.hasCompetingCreditPayment?.(loaded.token))) {
       const loadedToken = loaded.token;
       paidRow = await runRepositoryOperation(
         "payment.success.markInvoicePaid",
@@ -468,6 +489,11 @@ export async function evaluatePaymentSuccess(repository: MediaRepository, videos
       };
     }
 
+    if (paidRow.failure_reason === 'duplicate_payment_requires_review') {
+      return {...base,operation:'video_payment_review_required',chat_id:chatId,payment_token:paidRow.token,
+        payment_kind:resolvedAction.payment_kind,feature_key:resolvedAction.feature_key,
+        text:renderUx(getMediaUxCopy().video?.duplicate_payment_review),reason:'duplicate_payment_requires_review'};
+    }
     return fulfillPaidInvoice(paidRow, payload, resolvedAction);
   }
 
@@ -1004,11 +1030,8 @@ export async function fulfillSubscriptionPayment(repository: MediaRepository, vi
       }),
     );
 
-    const offerId = normalizeString(
-      typeof paidRow.payload_json?.idempotency_key === "string"
-        ? paidRow.payload_json.idempotency_key
-        : null,
-    );
+    const offerIdentity = paidRow.payment_source === 'credits' ? paidRow.payload_json?.offer_id : paidRow.payload_json?.idempotency_key;
+    const offerId = normalizeString(typeof offerIdentity === 'string' ? offerIdentity : null);
     if (offerId) {
       await runRepositoryOperation(
         "payment.subscription.clearActiveOffer",
@@ -1088,7 +1111,8 @@ export async function fulfillSceneAccessPayment(repository: MediaRepository, loa
       };
     }
 
-    const activatedCount = await runRepositoryOperation(
+    const existingCreditGrant = paidRow.payment_source === 'credits' && paidRow.status === 'fulfilled';
+    const activatedCount = existingCreditGrant ? 0 : await runRepositoryOperation(
       "payment.sceneAccess.activateSceneAccess",
       {
         chat_id: paidRow.chat_id,
@@ -1103,7 +1127,8 @@ export async function fulfillSceneAccessPayment(repository: MediaRepository, loa
         scene_access_sku: sceneAccessSku,
       }),
     );
-    const failureReason = activatedCount > 0
+    const active = existingCreditGrant || activatedCount > 0;
+    const failureReason = active
       ? null
       : await resolveSceneAccessActivationFailure(repository, 
         paidRow.chat_id,
@@ -1112,8 +1137,8 @@ export async function fulfillSceneAccessPayment(repository: MediaRepository, loa
 
     const receipt:MediaCommerceDecisionResponse = {
       ...base,
-      operation: activatedCount > 0 ? "scene_access_activated" : "noop",
-      text: activatedCount > 0
+      operation: active ? "scene_access_activated" : "noop",
+      text: active
         ? getMediaUxCopy().callbacks.scene_access_activated
         : undefined,
       chat_id:
@@ -1133,12 +1158,12 @@ export async function fulfillSceneAccessPayment(repository: MediaRepository, loa
       feature_key: action.feature_key,
       stored_count: activatedCount,
       reason:
-        activatedCount > 0
+        active
           ? "scene_access_activated"
           : failureReason,
     };
     const origin=parseJsonObject(payload.commerce_origin);
-    if(activatedCount && origin && (origin.surface==='photo'||origin.surface==='daily_photos') && receipt.target_message_id){
+    if(active && origin && (origin.surface==='photo'||origin.surface==='daily_photos') && receipt.target_message_id){
       const photo={...receipt,media_signature:typeof origin.media_signature==='string'?origin.media_signature:null,
         current_uuid:typeof origin.source_photo==='string'?origin.source_photo:null};
       const ctx=config.MEDIA_VIDEO_ENABLED && origin.surface==='photo'?await loadVideoContext(photo):null;
