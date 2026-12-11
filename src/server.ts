@@ -246,7 +246,7 @@ export function buildApp(options: BuildAppOptions = {}) {
         );
       })
       : Promise.resolve();
-    const result = await accessDecisionService.evaluate(parsed.data);
+    const result = await accessDecisionService.evaluate(parsed.data, request.log);
     await callbackAcknowledgement;
     return reply.send(result);
   };

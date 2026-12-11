@@ -1,8 +1,10 @@
+import { z } from "zod";
 import { config } from "../config.js";
 import { ChatAccessRepository } from "./chatAccessRepository.js";
 import { prependFreeBalances } from "../freeBalanceFormatter.js";
 import { isMaintenanceBlocked } from "../maintenance.js";
 import { normalizeNonNegativeInteger, normalizePositiveInteger } from "../numeric.js";
+import { safeErrorCode } from "../safeLogging.js";
 import type { LocalizationService } from "../localization.js";
 import { parseTelegramLanguage, type TelegramLanguage } from "../telegramLanguage.js";
 import type { TelegramUxCopy } from "../config.js";
@@ -25,6 +27,15 @@ const MENU_COMMAND = "/menu";
 const SUBSCRIPTION_COMMAND = "/subscription";
 const PAYSUPPORT_COMMAND = "/paysupport";
 const LANGUAGE_COMMAND = "/language";
+
+const privateStartUpdate = z.object({
+  update_id: z.number().int().safe(),
+  message: z.object({
+    from: z.object({ id: z.number().int().positive().safe(), is_bot: z.literal(false) }),
+    chat: z.object({ id: z.number(), type: z.literal("private") }),
+    text: z.string(),
+  }),
+});
 
 function hasAvailableFullUpgrade(context: AccessContext): boolean {
   if (!config.MEDIA_VIDEO_ENABLED || context.video_pass_active) return false;
@@ -80,6 +91,7 @@ type AccessRepository = Pick<
   | "admitMessage"
   | "setTelegramLanguage"
   | "registerTelegramNavigation"
+  | "recordTelegramAcquisition"
   | "resumeTelegramNavigation"
   | "observeTelegramUpdate"
   | "popActiveSubscriptionOffer"
@@ -131,6 +143,28 @@ function normalizeCallbackData(callbackData: string | null | undefined): string 
 function normalizeSource(source: string | null | undefined): string {
   const normalized = String(source ?? "").trim();
   return normalized || "telegram";
+}
+
+function privateStartAcquisition(input: AccessDecisionRequest, source: string, intent: RouterIntent) {
+  if (
+    source !== "telegram"
+    || intent !== "scene_start"
+    || input.event_type !== "command.received"
+    || input.continuation_navigation_revision != null
+  ) return null;
+
+  const parsed = privateStartUpdate.safeParse(input.raw_update);
+  if (!parsed.success) return null;
+  const { message, update_id } = parsed.data;
+  if (
+    update_id !== input.update_id
+    || message.from.id !== input.source_user_id
+    || message.chat.id !== input.chat_id
+    || message.from.id !== message.chat.id
+  ) return null;
+
+  const startParam = /^\/start +([A-Za-z0-9_-]{1,64})$/u.exec(message.text)?.[1];
+  return startParam ? { telegramUserId: message.from.id, startParam } : null;
 }
 
 function buildIdempotencyKey(
@@ -580,10 +614,19 @@ export class AccessDecisionService {
 
   async evaluate(
     input: AccessDecisionRequest,
+    logger: Pick<Console, "warn"> = console,
   ): Promise<AccessDecisionResponse> {
     const classification = classifyRouterInput(input);
     const source = normalizeSource(input.source);
     const sourceUserId = normalizePositiveInteger(input.source_user_id);
+    const acquisition = privateStartAcquisition(input, source, classification.intent);
+    if (acquisition) {
+      try {
+        await this.repository.recordTelegramAcquisition(acquisition.telegramUserId, acquisition.startParam);
+      } catch (error) {
+        logger.warn({ code: safeErrorCode(error) }, "Telegram acquisition recording failed");
+      }
+    }
     const shouldResolvePassthroughLanguage = !requiresAccessContext(classification)
       || (
         isMaintenanceUserAction(input, classification)

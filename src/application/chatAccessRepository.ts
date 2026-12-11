@@ -50,6 +50,26 @@ export class ChatAccessRepository {
 
   readonly setTelegramLanguage;
 
+  async recordTelegramAcquisition(telegramUserId: number, startParam: string): Promise<void> {
+    await this.query`
+      WITH input AS (SELECT ${telegramUserId}::bigint AS telegram_id)
+      INSERT INTO app_private.telegram_acquisition (telegram_user_id, start_param, is_new_user)
+      SELECT telegram_id, ${startParam}::text,
+        NOT EXISTS (
+          SELECT 1 FROM app_private.telegram_acquisition WHERE telegram_user_id = input.telegram_id
+        ) AND NOT EXISTS (
+          SELECT 1 FROM public.user_identities
+          WHERE provider = 'telegram' AND external_id = input.telegram_id::text
+        ) AND NOT EXISTS (
+          SELECT 1 FROM public.chat_state
+          WHERE source = 'telegram'
+            AND COALESCE(source_user_id, chat_id) = input.telegram_id
+        )
+      FROM input
+      ON CONFLICT (telegram_user_id, start_param) DO NOTHING
+    `;
+  }
+
   async registerTelegramNavigation(input: {
     chatId: number;
     updateId: number;
