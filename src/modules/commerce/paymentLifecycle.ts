@@ -155,14 +155,14 @@ export async function evaluatePrecheckout(repository: MediaRepository, videos: V
           if (!await videoInvoiceAllowed(videos, chatId,invoiceSceneSessionId,validationAction.feature_key,payload)) {
             validation={...validation,ok:false,error:getMediaUxCopy().payment_errors.stale,reason:'video_invoice_stale'};
           }
-        } else if (sceneStatus.subscription_active) {
+        } else if (validationAction.feature_key !== 'fast_scene_skip' && sceneStatus.subscription_active) {
           validation = {
             ...validation,
             ok: false,
             error: getMediaUxCopy().payment_errors.subscription_active,
             reason: "subscription_already_active",
           };
-        } else if (sceneStatus.scene_access_active) {
+        } else if (validationAction.feature_key !== 'fast_scene_skip' && sceneStatus.scene_access_active) {
           validation = {
             ...validation,
             ok: false,
