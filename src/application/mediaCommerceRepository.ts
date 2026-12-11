@@ -47,6 +47,18 @@ export class MediaCommerceRepository {
     return getTelegramCreditState(this.query, chatId, telegramId);
   }
 
+  async claimTelegramCreditTopupHint(telegramUserId: number): Promise<boolean> {
+    const [row] = await this.query<{ shown_count: number }[]>`
+      INSERT INTO app_private.telegram_credit_topup_hint AS hint (telegram_user_id, shown_count)
+      VALUES (${telegramUserId}, 1)
+      ON CONFLICT (telegram_user_id) DO UPDATE
+      SET shown_count = hint.shown_count + 1
+      WHERE hint.shown_count < 3
+      RETURNING shown_count
+    `;
+    return row != null;
+  }
+
   debitTelegramCredits(input: TelegramCreditIntent) {
     return debitTelegramCredits(this.query, input);
   }

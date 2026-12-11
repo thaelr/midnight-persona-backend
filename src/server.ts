@@ -293,7 +293,7 @@ export function buildApp(options: BuildAppOptions = {}) {
 
       const result = await runWithRequestContext(
         { requestId: request.id },
-        () => mediaCommerceDecisionService.evaluate(parsed.data),
+        () => mediaCommerceDecisionService.evaluate(parsed.data, request.log),
       );
       const resolvedTelegramChatId = result.telegram_chat_id
         ?? parsed.data.telegram_chat_id

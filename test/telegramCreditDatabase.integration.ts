@@ -19,6 +19,7 @@ test('Telegram credit settlement in PostgreSQL',async t=>{
     {...plan,sku:'tg_crd_full',tier:'full',days:30,amount_xtr:30,amount_crd:140}]);
   setMediaPlanFixture('photos',[{...plan,sku:'tg_crd_photo'}]);
   setMediaPlanFixture('actions',[{...plan,sku:'tg_crd_scene',feature_key:'scene_unlock'},
+    {...plan,sku:'tg_crd_skip',feature_key:'fast_scene_skip'},
     {...plan,sku:'tg_crd_video',feature_key:'video_unlock'},
     {...plan,sku:'tg_crd_pass',feature_key:'video_pass',
       scene_unlock_upgrade:{amount_xtr:6,amount_rub:9,amount_crd:40,discount_percent:0}}]);
@@ -89,6 +90,102 @@ test('Telegram credit settlement in PostgreSQL',async t=>{
   const confirm=(f:Fixture,token:string,action='feature_payment')=>telegram.markInvoicePaid({token,chat_id:f.chat,expected_kind:'invoice_payload',expected_action_kind:action,
     payment_source:'stars',telegram_payment_charge_id:'charge-'+token,provider_payment_charge_id:'provider-'+token,payment_currency:'XTR',payment_total_amount:10});
   const spend=async(f:Fixture)=>Number((await db`SELECT count(*) n FROM app_private.credit_ledger WHERE user_id=${f.user} AND reason='spend'`)[0]!.n);
+  await t.test('CRD top-up hint is capped across real checkouts and Telegram characters',async scenario=>{
+    const {MediaCommerceDecisionService}=await import('../src/application/mediaCommerceDecision.js');
+    const hint='Top up your credits on the web by card or crypto';
+    const insufficient='Not enough credits. One balance for bot and web. Top up on the web by card or crypto.';
+    const copy={...testTelegramUxCopy,commerce_ui:{...testTelegramUxCopy.commerce_ui,credit_topup_hint:hint,credit_insufficient:insufficient}};
+    const service=new MediaCommerceDecisionService(telegram,{
+      async createStarsInvoice(input){return {invoice_link:'https://t.me/fixture/'+input.payload};},
+    },null,videos,undefined,{async getTelegramCopy(){return copy;}});
+    const first=await setup(0),second=await sibling(first),other=await setup(0),panel=444;
+    const counter=async(tg:number)=>Number((await db`SELECT shown_count FROM app_private.telegram_credit_topup_hint WHERE telegram_user_id=${tg}`)[0]?.shown_count??0);
+    const context=(f:Fixture)=>({chat_id:f.chat,source_user_id:f.tg,telegram_chat_id:f.tg,scene_session_id:f.scene,
+      target_message_id:panel,turn_no:1,scene_turn_no:1,commerce_capabilities_version:1 as const});
+    const click=(f:Fixture,data:string,rawData=data,rawSender=f.tg,logger?:Pick<Console,'warn'>)=>{
+      const id=randomUUID();
+      return service.evaluate({...context(f),event_type:'callback_query.received',callback_data:data,callback_query_id:id,inbound_message_id:panel,
+        raw_update:{callback_query:{id,data:rawData,from:{id:rawSender},message:{message_id:panel,chat:{id:f.tg,type:'private'}}}}},logger);
+    };
+    const skipOffer=async(f:Fixture)=>{
+      const offer=await service.evaluate({...context(f),interaction_mode:'feature_offer',feature_key:'fast_scene_skip',scene_mode:'roleplay'});
+      const reveal=offer.token_rows?.find(row=>row.action_kind==='reveal_feature_payment_options');
+      assert.ok(reveal);
+      assert.equal(await counter(f.tg),0);
+      return reveal.token;
+    };
+    const firstSkip=await skipOffer(first),secondSkip=await skipOffer(second),otherSkip=await skipOffer(other);
+    const subscription=await service.evaluate({...context(second),interaction_mode:'subscription_offer',
+      subscription_offer_reason:'subscription_command',idempotency_key:randomUUID()});
+    const purchase=subscription.commerce_capabilities?.products.find(p=>p.sku==='tg_crd_sub');
+    assert.ok(purchase?.callback_data&&purchase.credit_payment);
+    const scene=subscription.commerce_capabilities?.products.find(p=>p.feature_key==='scene_unlock');
+    assert.ok(scene?.callback_data&&scene.credit_payment);
+    const finalized=await service.evaluate({...context(second),interaction_mode:'finalize_subscription_offer',offer_message_id:panel,
+      subscription_invoice_tokens:subscription.subscription_invoice_tokens,
+      subscription_credit_tokens:subscription.subscription_credit_tokens});
+    assert.equal(finalized.operation,'subscription_offer_finalized');
+    const refresh=subscription.commerce_capabilities?.controls.refresh;
+    assert.ok(refresh);
+
+    const invalid=await click(first,'missing-token');
+    assert.equal(invalid.callback_valid,false);
+    assert.equal((await click(first,firstSkip,'synthetic-other-button')).callback_answer_text,'');
+    assert.equal((await click(first,firstSkip,firstSkip,other.tg)).callback_answer_text,'');
+    assert.equal((await click(second,refresh)).callback_answer_text,'');
+    assert.equal(await counter(first.tg),0);
+
+    const reveal=await click(first,firstSkip);
+    assert.equal(reveal.callback_answer_text,hint);
+    assert.equal(reveal.callback_show_alert,false);
+    assert.equal(reveal.telegram_credit_ui?.topup_url,undefined);
+    assert.ok(reveal.credit_payment);
+    const shortfall=await click(first,reveal.credit_payment.callback_data);
+    assert.equal(shortfall.callback_answer_text,insufficient);
+    assert.equal(shortfall.callback_show_alert,true);
+    assert.equal(await spend(first),0);
+    assert.equal(await counter(first.tg),1);
+
+    const sub=await click(second,purchase.callback_data,`ui:chat:${purchase.callback_data}`);
+    assert.equal(sub.commerce_capabilities?.selected_purchase?.sku,purchase.sku);
+    assert.equal(sub.callback_answer_text,hint);
+    const unlock=await click(second,scene.callback_data,`ui:chat:${scene.callback_data}`);
+    assert.equal(unlock.commerce_capabilities?.selected_purchase?.purchase_context,'access_only');
+    assert.equal(unlock.callback_answer_text,hint);
+    assert.equal((await click(second,secondSkip)).callback_answer_text,'');
+    assert.equal(await counter(first.tg),3);
+    assert.equal((await click(other,otherSkip)).callback_answer_text,hint);
+    assert.equal(await counter(other.tg),1);
+
+    const warnings:unknown[]=[];
+    const unavailable=scenario.mock.method(telegram,'claimTelegramCreditTopupHint',async()=>{throw new Error('fixture database failure');});
+    const checkout=await click(other,otherSkip,otherSkip,other.tg,{warn(details){warnings.push(details);}});
+    unavailable.mock.restore();
+    assert.equal(checkout.callback_answer_text,'');
+    assert.ok(checkout.credit_payment);
+    assert.equal(warnings.length,1);
+    assert.equal(await counter(other.tg),1);
+
+    const concurrent=randomInt(5100000000,5500000000);
+    const claims=await Promise.all(Array.from({length:12},()=>telegram.claimTelegramCreditTopupHint(concurrent)));
+    assert.equal(claims.filter(Boolean).length,3);
+    assert.equal(await counter(concurrent),3);
+    assert.equal(await telegram.claimTelegramCreditTopupHint(concurrent),false);
+    const localeRows=await db`SELECT locale,copy_json #>> '{commerce_ui,credit_topup_hint}' AS hint
+      FROM public.ui_localizations WHERE namespace='telegram' AND locale IN ('ar','en','ru') ORDER BY locale`;
+    assert.deepEqual(localeRows.map(row=>[row.locale,row.hint]),[
+      ['ar','يمكنك شحن رصيدك عبر الويب بالبطاقة أو العملات الرقمية'],
+      ['en',hint],
+      ['ru','Кредиты можно пополнить в вебе картой или криптой'],
+    ]);
+    const [permissions]=await db`SELECT c.relrowsecurity AS rls,
+      has_any_column_privilege('anon',c.oid,'SELECT,INSERT,UPDATE') AS anon,
+      has_any_column_privilege('authenticated',c.oid,'SELECT,INSERT,UPDATE') AS authenticated,
+      has_column_privilege('service_role',c.oid,'telegram_user_id','UPDATE') AS can_reassign,
+      has_table_privilege('service_role',c.oid,'DELETE') AS can_delete
+      FROM pg_class c WHERE c.oid='app_private.telegram_credit_topup_hint'::regclass`;
+    assert.deepEqual({...permissions},{rls:true,anon:false,authenticated:false,can_reassign:false,can_delete:false});
+  });
   await t.test('a paid VideoPass reserves its included rights only in its scene, until its three-day grant expires',async()=>{
     const f=await setup(500),other=await sibling(f),clip=await availableClip(f);
     const pass=await intent(f,'video_pass',{...clip,purchase_variant:'standard',purchase_context:'access_and_video'});

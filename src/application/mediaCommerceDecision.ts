@@ -36,6 +36,7 @@ import { resolveInvoiceActionResult } from '../modules/commerce/paymentFlow.js';
 import { InsufficientCreditsError, WebError } from '../web/types.js';
 import { TelegramCreditDelivery, type TelegramCreditReference } from '../modules/commerce/telegramCreditDelivery.js';
 import { resolveAbTestSelection } from '../modules/experiments/selection.js';
+import { safeErrorCode } from '../safeLogging.js';
 
 export { MediaCommerceOperationError } from '../mediaCommerce/operations.js';
 export { buildPaymentOption } from './mediaCommerce/paymentResponses.js';
@@ -56,6 +57,8 @@ type SubscriptionCatalogPlan = ReturnType<typeof resolveSubscriptionPlans>[numbe
 };
 const FREE_CALLBACK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 type TelegramCreditPlan = {sku:string; amount_crd?:number|null; original_amount_crd?:number|null; promo_key_crd?:string|null};
+const explicitPaymentReveal = Symbol('explicitPaymentReveal');
+type LocalizedDecision = MediaCommerceDecisionResponse & {[explicitPaymentReveal]?: true};
 const photoClickInvoiceToken = (offerToken: string) => 'photo-unlock-click:' + offerToken;
 
 function replaceCount(template: string, count: number): string {
@@ -362,6 +365,7 @@ export class MediaCommerceDecisionService {
 
   async evaluate(
     input: MediaCommerceDecisionRequest,
+    logger: Pick<Console, 'warn'> = console,
   ): Promise<MediaCommerceDecisionResponse> {
     if (input.interaction_mode === 'acknowledge_credit_delivery') {
       const { credit_purchase_id: id, payment_token: token, chat_id: chat, credit_delivery_lease: lease } = input;
@@ -397,14 +401,52 @@ export class MediaCommerceDecisionService {
       : {};
 
     return runWithMediaLocalization({ language, uxCopy, commerceCopy }, async () => {
-      const response = recovery ? await this.resumeCreditPurchase(recovery, buildBaseResponse(input,'callback')) : await this.evaluateLocalized(input);
-      return { ...response, language, ux_copy: uxCopy };
+      const result: LocalizedDecision = recovery
+        ? await this.resumeCreditPurchase(recovery, buildBaseResponse(input,'callback'))
+        : await this.evaluateLocalized(input);
+      const {[explicitPaymentReveal]:revealed,...response} = result;
+      const reply = {...response, language, ux_copy: uxCopy};
+      if (!revealed || response.callback_valid !== true || !response.callback_query_id
+        || response.callback_answer_text?.trim() || response.callback_show_alert === true) return reply;
+
+      const caps = response.commerce_capabilities;
+      const selected = caps?.selected_purchase;
+      const credit = response.operation === 'feature_payment_options_revealed' ? response.credit_payment
+        : (response.operation === 'video_ui_ready' || response.operation === 'subscription_offer_ready') && selected
+          ? caps?.products.find(product => product.sku === selected.sku && product.feature_key === selected.feature_key
+            && product.purchase_variant === selected.purchase_variant && product.purchase_context === selected.purchase_context
+            && !product.gift_available)?.credit_payment
+          : undefined;
+      const hint = getMediaUxCopy().commerce_ui?.credit_topup_hint;
+      if (!hint || !credit?.callback_data || credit.source !== 'crd' || credit.currency !== 'CRD'
+        || normalizePositiveInteger(credit.amount) == null || !this.repository.claimTelegramCreditTopupHint) return reply;
+
+      // n8n unwraps transport prefixes for token lookup. Require the same button
+      // in the original private callback, including when n8n prepares a panel internally.
+      const query = parseJsonObject(parseJsonObject(input.raw_update)?.callback_query);
+      const chat = parseJsonObject(parseJsonObject(query?.message)?.chat);
+      const sender = normalizePositiveInteger(parseJsonObject(query?.from)?.id);
+      const callbackData = typeof query?.data === 'string' ? query.data.replace(/^ui:(?:chat|video):(?=btn_[0-9a-f]{32}$)/, '') : null;
+      if (!sender || sender !== normalizePositiveInteger(chat?.id) || callbackData !== input.callback_data
+        || query?.id !== response.callback_query_id
+        || (input.source_user_id != null && sender !== input.source_user_id)
+        || (input.telegram_chat_id != null && sender !== input.telegram_chat_id)
+        || (input.chat_id != null && response.chat_id !== input.chat_id)) return reply;
+
+      try {
+        if (await this.repository.claimTelegramCreditTopupHint(sender)) {
+          return {...reply, callback_answer_text:hint, callback_show_alert:false};
+        }
+      } catch (error) {
+        logger.warn({code:safeErrorCode(error), callback_query_id:response.callback_query_id}, 'Telegram credit top-up hint claim failed');
+      }
+      return reply;
     });
   }
 
   private async evaluateLocalized(
     input: MediaCommerceDecisionRequest,
-  ): Promise<MediaCommerceDecisionResponse> {
+  ): Promise<LocalizedDecision> {
     if (config.MEDIA_VIDEO_ENABLED && ['video_context','claim_video_delivery','finalize_video_delivery'].includes(input.interaction_mode ?? '')) {
       return this.evaluateVideoTransport(input);
     }
@@ -478,7 +520,7 @@ export class MediaCommerceDecisionService {
     return response;
   }
 
-  private async evaluateCore(input: MediaCommerceDecisionRequest): Promise<MediaCommerceDecisionResponse> {
+  private async evaluateCore(input: MediaCommerceDecisionRequest): Promise<LocalizedDecision> {
     const route = classifyRoute(input);
 
     switch (route) {
@@ -2392,7 +2434,7 @@ base={
 
   private async evaluateCallback(
     input: MediaCommerceDecisionRequest,
-  ): Promise<MediaCommerceDecisionResponse> {
+  ): Promise<LocalizedDecision> {
     const base = buildBaseResponse(input, "callback");
     const token = normalizeString(input.callback_data);
     const chatId = normalizePositiveInteger(input.chat_id);
@@ -2535,7 +2577,10 @@ base={
       return this.evaluateVideoPanelCallback(callbackBase, payload, actionKind!, input);
     }
     if(['commerce_scene','commerce_back','commerce_pay','commerce_account_pay','commerce_photo_pay','commerce_subscriptions','commerce_ui_refresh','video_request','video_pass_options'].includes(actionKind??'')){
-      return this.commerceCallback(callbackBase,payload,actionKind!,input);
+      const response = await this.commerceCallback(callbackBase,payload,actionKind!,input);
+      const revealed = actionKind === 'commerce_pay' || actionKind === 'commerce_account_pay' || actionKind === 'commerce_photo_pay'
+        || (actionKind === 'commerce_subscriptions' && typeof payload.selected_sku === 'string');
+      return revealed ? {...response,[explicitPaymentReveal]:true} : response;
     }
 
     if (
@@ -2583,10 +2628,11 @@ base={
       && callbackRow?.found
       && callbackRow.token
     ) {
-      return this.evaluateRevealFeaturePaymentOptionsCallback(
+      const response = await this.evaluateRevealFeaturePaymentOptionsCallback(
         callbackBase,
         payload,
       );
+      return {...response,[explicitPaymentReveal]:true};
     }
 
     if (

@@ -117,7 +117,7 @@ export const telegramUxCopySchema = z.object({
     scene_unlock:textSchema, video_pass:textSchema, scene_unlock_upgrade:textSchema, video_unlock:textSchema,
     free_scene_unlock:textSchema, free:textSchema.optional(),
     subscription_pay_crd:textSchema.optional(), credit_topup:textSchema.optional(),
-    credit_insufficient:textSchema.optional(), credit_balance:textSchema.optional(),
+    credit_insufficient:textSchema.optional(), credit_balance:textSchema.optional(), credit_topup_hint:textSchema.optional(),
     subscription_activated:textSchema.optional(),
     continue_on_web:textSchema.optional(), daily_messages_with_web:textSchema.optional(), daily_messages_with_web_unlock:textSchema.optional(),
   }).passthrough().optional(),
