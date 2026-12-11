@@ -11,6 +11,7 @@ setMediaPlanFixture('photos',[{ ...plan, sku: "photo", amount_xtr: 10, amount_ru
 setMediaPlanFixture('actions',[{ ...plan, sku: "unlock", feature_key: "scene_unlock", amount_xtr: 80, amount_rub: 400 }]);
 const { config } = await import("../src/config.js");
 const { MediaCommerceDecisionService } = await import("../src/application/mediaCommerceDecision.js");
+const { WebCommerceService } = await import("../src/web/commerce.js");
 const { resolveSubscriptionPlans, resolvePhotoPlanBySku, resolveActionPlanByFeatureKey } = await import("../src/modules/products/plans.js");
 type Repository = ConstructorParameters<typeof MediaCommerceDecisionService>[0];
 
@@ -22,6 +23,52 @@ function strictService(calls: string[], assignment?: unknown) {
   } }) as Repository;
   return new MediaCommerceDecisionService(repository, { async createStarsInvoice() { throw new Error("Unexpected Stars side effect"); } }, { async createPayment() { throw new Error("Unexpected SBP side effect"); } });
 }
+
+test("Web catalog returns base CRD reference prices without a chat during a promotion", async (t) => {
+  t.mock.timers.enable({apis:["Date"],now:Date.UTC(2026,9,25)});
+  const {MEDIA_PHOTO_PLANS_JSON,MEDIA_ACTION_PLANS_JSON,MEDIA_PROMOTIONS_JSON}=config;
+  const creditsEnabled=config.webCredits.enabled;
+  t.after(()=>{
+    Object.assign(config,{MEDIA_PHOTO_PLANS_JSON,MEDIA_ACTION_PLANS_JSON,MEDIA_PROMOTIONS_JSON});
+    config.webCredits.enabled=creditsEnabled;
+  });
+  config.webCredits.enabled=true;
+  config.MEDIA_PHOTO_PLANS_JSON=[{...plan,sku:"payment_media_1",amount_crd:40}];
+  config.MEDIA_ACTION_PLANS_JSON=[
+    {...plan,sku:"skip",feature_key:"fast_scene_skip",amount_crd:120},
+    {...plan,sku:"video",feature_key:"video_unlock",amount_crd:160},
+    {...plan,sku:"unlock",feature_key:"scene_unlock",amount_crd:250},
+    {...plan,sku:"pass",feature_key:"video_pass",amount_crd:400},
+  ];
+  config.MEDIA_PROMOTIONS_JSON=[{promo_key:"promotion",starts_at:"2026-10-24T00:00:00Z",ends_at:"2026-10-26T00:00:00Z",
+    items:[{sku:"payment_media_1",promo_amount_crd:15},{sku:"unlock",promo_amount_crd:100}]}];
+  const calls:string[]=[];
+  type Args=ConstructorParameters<typeof WebCommerceService>;
+  const service=new WebCommerceService(
+    {getEntitlements:async()=>({})} as unknown as Args[0],
+    {list:()=>[]} as unknown as Args[1],
+    strictService(calls),
+    {} as Args[3],
+  );
+  const catalog=await service.catalog("account");
+  const reference={photo_unlock:40,fast_scene_skip:120,video_unlock:160,scene_unlock:250,video_pass:400};
+  assert.deepEqual(catalog.credit_price_reference,reference);
+  assert.equal(catalog.pricing_requires_chat,true);
+  const photo=catalog.products.find(product=>product.kind==="photo"&&product.sku==="payment_media_1");
+  const unlock=catalog.products.find(product=>product.kind==="feature"&&product.sku==="unlock");
+  assert.ok(photo?.kind==="photo"&&unlock?.kind==="feature");
+  assert.equal(photo.credit_price,15);
+  assert.equal(unlock.credit_price,100);
+  assert.ok(!catalog.products.some(product=>product.sku==="pass"||product.sku==="skip"));
+  assert.deepEqual(calls,[]);
+  config.MEDIA_PROMOTIONS_JSON=[];
+  assert.deepEqual((await service.catalog("account")).credit_price_reference,reference);
+  config.MEDIA_PHOTO_PLANS_JSON=[];
+  delete config.MEDIA_ACTION_PLANS_JSON[0]!.amount_crd;
+  assert.deepEqual((await service.catalog("account")).credit_price_reference,{...reference,photo_unlock:null,fast_scene_skip:null});
+  config.webCredits.enabled=false;
+  assert.ok(!("credit_price_reference" in await service.catalog("account")));
+});
 
 test("Web plans reuse the same effective promotions as existing Commerce without creating invoices", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 25) });

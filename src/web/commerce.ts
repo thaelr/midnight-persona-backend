@@ -14,7 +14,7 @@ import {verifiedMethods} from '../modules/accounts/verifiedIdentity.js';
 import type {WebIdentity} from './types.js';
 import {creditTopupSku,photoPrice,topupCatalog,topupProviders} from '../modules/products/creditPricing.js';
 import {webProductPrice} from '../modules/products/webProductPlans.js';
-import { config } from '../config.js';
+import { config, maxCommerceAmount } from '../config.js';
 import type { WebProductPlan } from './commerceTypes.js';
 import type { LocalizationService } from '../localization.js';
 import type {WebPhotoPanelAction} from '../modules/media/webPhotoPanels.js';
@@ -116,7 +116,18 @@ export class WebCommerceService {
    requires_chat:boolean;show_in_panel:boolean;upgrade:null;settlement_methods:string[];providers:string[];
    subscription_days?:never;subscription_action?:never;feature_key?:never;free_available?:never;purchase_variant?:never}={kind:'credit_topup',sku:creditTopupSku,title:'Credits',description:'Midnight Persona credits',price:null,original_price:null,promo_key:null,
    requires_chat:false,show_in_panel:false,upgrade:null,settlement_methods:['external'],providers:Object.keys(topup.quotes)};
-  return {products:[...products,item],providers:[...new Set([...fiatProviders,...item.providers])],pricing_requires_chat:chatId==null,credit_topup:topup};
+  const baseCreditPrice=(amount?:number|null)=>amount!=null&&Number.isSafeInteger(amount)&&amount>0&&amount<=maxCommerceAmount?amount:null;
+  const actionPrice=(feature:string)=>baseCreditPrice(config.MEDIA_ACTION_PLANS_JSON.find(plan=>plan.feature_key===feature)?.amount_crd);
+  return {
+   products:[...products,item],providers:[...new Set([...fiatProviders,...item.providers])],pricing_requires_chat:chatId==null,credit_topup:topup,
+   credit_price_reference:{
+    photo_unlock:baseCreditPrice(config.MEDIA_PHOTO_PLANS_JSON.find(plan=>plan.sku==='payment_media_1')?.amount_crd),
+    fast_scene_skip:actionPrice('fast_scene_skip'),
+    video_unlock:actionPrice('video_unlock'),
+    scene_unlock:actionPrice('scene_unlock'),
+    video_pass:actionPrice('video_pass'),
+   },
+  };
  }
  async receiptByClient(userId:string,clientId:string){
   const purchase=await this.repository.findByClient(userId,clientId);

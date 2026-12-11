@@ -6832,6 +6832,59 @@
           "pricing_requires_chat": {
             "type": "boolean"
           },
+          "credit_price_reference": {
+            "type": "object",
+            "description": "Base CRD prices for display only. Independent of chat, account eligibility and promotions.",
+            "required": [
+              "photo_unlock",
+              "fast_scene_skip",
+              "video_unlock",
+              "scene_unlock",
+              "video_pass"
+            ],
+            "properties": {
+              "photo_unlock": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              "fast_scene_skip": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              "video_unlock": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              "scene_unlock": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              "video_pass": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 2147483647
+              }
+            }
+          },
           "credit_topup": {
             "type": "object",
             "properties": {
