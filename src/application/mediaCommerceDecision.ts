@@ -1028,7 +1028,7 @@ original_amount:opt.original_amount,currency:opt.currency,prices:paymentOptionPr
     const surface=payload.surface;
     const url=config.WEB_PUBLIC_ORIGIN ? new URL('/?entry=telegram#profile/access',config.WEB_PUBLIC_ORIGIN).href : undefined;
     const copy=getMediaUxCopy().commerce_ui;
-    const answer={callback_valid:true,callback_answer_text:copy?.credit_insufficient,callback_show_alert:false};
+    const answer={callback_valid:true,callback_answer_text:copy?.credit_insufficient,callback_show_alert:true};
     const feature=payload.feature_key;
     const invoiceIds=feature==='photo_unlock' && typeof payload.photo_token==='string' ? [photoClickInvoiceToken(payload.photo_token)]
       : normalizeInvoiceTokens(payload.existing_stars_tokens);
