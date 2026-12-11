@@ -1,6 +1,7 @@
 import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import type { TelegramLanguage } from "../src/telegramLanguage.js";
 import type { AccessContext, AccessDecisionRequest } from "../src/types.js";
 import { installTestEnv, testTelegramUxCopy } from "./testEnv.js";
@@ -146,6 +147,10 @@ type MockRepository = {
     currentOfferId: string | null,
   ) => Promise<number | null>;
 };
+
+function sceneFingerprint(id: string): string {
+  return createHash("sha256").update(id, "utf8").digest("hex").slice(0, 32);
+}
 
 function buildAccessContext(
   overrides: Partial<AccessContext> = {},
@@ -1278,6 +1283,61 @@ test("rejects legacy unbound reset callbacks", async () => {
   assert.equal(result.action, "handle_newscene_confirm");
   assert.equal(result.newscene_callback_valid, false);
 });
+
+const fingerprintSceneIds = [
+  "scene-character-2",
+  "fast_scene_skip:tg_crd_7c9e1b3d-5a6f-4b8d-8c0e-2f4a6b8d0e1c",
+];
+
+for (const sceneSessionId of fingerprintSceneIds) {
+  test(`binds the reset confirmation to scene ${sceneSessionId}`, async () => {
+    const staleSceneId = sceneSessionId === fingerprintSceneIds[0]
+      ? fingerprintSceneIds[1]
+      : fingerprintSceneIds[0];
+    const { service, calls } = createService(buildAccessContext({
+      chat_id: 202,
+      telegram_chat_id: 101,
+      character_i: 2,
+      selected_character_i: 2,
+      active_scene_session_id: sceneSessionId,
+      active_scene_exists: true,
+      scene_turn_no: 7,
+    }));
+
+    const start = await service.evaluate(buildRequest({
+      command: "/start",
+      event_type: "command.received",
+      message_type: "command",
+      user_message: null,
+      character_i: null,
+    }));
+    assert.equal(start.action, "show_newscene_confirm");
+    assert.equal(start.newscene_fingerprint, sceneFingerprint(sceneSessionId));
+
+    const valid = await service.evaluate(buildRequest({
+      event_type: "callback_query.received",
+      callback_query_id: "fingerprint-callback",
+      callback_data: `newscene_confirm:yes:2:h:${sceneFingerprint(sceneSessionId)}`,
+      character_i: null,
+      user_message: null,
+    }));
+    assert.equal(valid.action, "handle_newscene_confirm");
+    assert.equal(valid.newscene_callback_valid, true);
+    assert.equal(valid.expected_scene_session_id, sceneSessionId);
+    assert.equal(calls[1]?.requestedCharacterId, 2);
+    assert.equal(calls[1]?.updateSelectedCharacter, false);
+
+    const stale = await service.evaluate(buildRequest({
+      event_type: "callback_query.received",
+      callback_query_id: "stale-fingerprint-callback",
+      callback_data: `newscene_confirm:yes:2:h:${sceneFingerprint(staleSceneId)}`,
+      character_i: null,
+      user_message: null,
+    }));
+    assert.equal(stale.newscene_callback_valid, false);
+    assert.equal(stale.expected_scene_session_id, null);
+  });
+}
 
 test("routes valid structured callbacks by exact contract", async () => {
   const cases = [

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { config } from "../config.js";
 import { ChatAccessRepository } from "./chatAccessRepository.js";
@@ -81,6 +82,7 @@ type RouterClassification = {
   post_accept_intent?: "start" | "menu" | "subscription" | "paysupport" | null;
   newscene_action?: "yes" | "no" | null;
   expected_scene_session_id?: string | null;
+  expected_scene_fingerprint?: string | null;
   newscene_callback_bound?: boolean;
   selected_language?: TelegramLanguage | null;
 };
@@ -274,6 +276,13 @@ function shouldDismissSubscriptionOffer(classification: RouterClassification): b
     && classification.intent !== "noop";
 }
 
+function sceneFingerprint(id: string): string {
+  return createHash("sha256")
+    .update(id, "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
 function ignoreStructuredCallback(): RouterClassification {
   return {
     domain: "interaction",
@@ -327,24 +336,49 @@ function parseStructuredCallback(
     }
     case "newscene_confirm": {
       if (
-        (parts.length !== 2 && parts.length !== 4)
+        ![2, 4, 5].includes(parts.length)
         || !["yes", "no"].includes(parts[1] ?? "")
       ) {
         return ignoreStructuredCallback();
       }
 
-      const characterId = parts.length === 4
-        ? normalizePositiveInteger(parts[2])
-        : null;
-      const expectedSceneSessionId = parts.length === 4
+      const legacyBound = parts.length === 4;
+      const fingerprintBound = parts.length === 5;
+
+      const characterId =
+        legacyBound || fingerprintBound
+          ? normalizePositiveInteger(parts[2])
+          : null;
+
+      const expectedSceneSessionId = legacyBound
         ? String(parts[3] ?? "").trim()
         : null;
+
+      const expectedSceneFingerprint = fingerprintBound
+        ? String(parts[4] ?? "")
+        : null;
+
       if (
-        parts.length === 4
+        (legacyBound || fingerprintBound)
+        && characterId == null
+      ) {
+        return ignoreStructuredCallback();
+      }
+
+      if (
+        legacyBound
+        && !expectedSceneSessionId
+      ) {
+        return ignoreStructuredCallback();
+      }
+
+      if (
+        fingerprintBound
         && (
-          characterId == null
-          || !expectedSceneSessionId
-          || expectedSceneSessionId.includes(":")
+          parts[3] !== "h"
+          || !/^[a-f0-9]{32}$/.test(
+            expectedSceneFingerprint ?? ""
+          )
         )
       ) {
         return ignoreStructuredCallback();
@@ -357,7 +391,9 @@ function parseStructuredCallback(
         newscene_action: parts[1] as "yes" | "no",
         character_i: characterId,
         expected_scene_session_id: expectedSceneSessionId,
-        newscene_callback_bound: parts.length === 4,
+        expected_scene_fingerprint: expectedSceneFingerprint,
+        newscene_callback_bound:
+          legacyBound || fingerprintBound,
       };
     }
     case "character_select": {
@@ -832,6 +868,28 @@ export class AccessDecisionService {
 
     const hasSceneSession = Boolean(accessContext.active_scene_session_id);
     const hasStartedScene = accessContext.active_scene_exists;
+    const activeSceneId = accessContext.active_scene_session_id;
+    const activeSceneFingerprint = activeSceneId
+      ? sceneFingerprint(activeSceneId)
+      : null;
+    const newsceneCallbackValid =
+      classification.intent === "newscene_confirm"
+        ? (
+          classification.newscene_callback_bound === true
+          && effectiveCharacterId != null
+          && effectiveCharacterId === accessContext.character_i
+          && effectiveCharacterId === accessContext.selected_character_i
+          && accessContext.active_scene_exists
+          && activeSceneId != null
+          && (
+            classification.expected_scene_fingerprint != null
+              ? classification.expected_scene_fingerprint
+                === activeSceneFingerprint
+              : classification.expected_scene_session_id
+                === activeSceneId
+          )
+        )
+        : null;
     const contextFields = {
       language,
       language_confirmed_at: languageConfirmedAt,
@@ -859,16 +917,12 @@ export class AccessDecisionService {
       selected_character_i: accessContext.selected_character_i,
       active_menu_screen: accessContext.active_menu_screen,
       active_menu_message_id: accessContext.active_menu_message_id,
-      newscene_callback_valid: classification.intent === "newscene_confirm"
-        ? classification.newscene_callback_bound === true
-          && effectiveCharacterId != null
-          && effectiveCharacterId === accessContext.character_i
-          && effectiveCharacterId === accessContext.selected_character_i
-          && accessContext.active_scene_exists
-          && classification.expected_scene_session_id != null
-          && classification.expected_scene_session_id
-            === accessContext.active_scene_session_id
-        : null,
+      newscene_fingerprint: activeSceneFingerprint,
+      newscene_callback_valid: newsceneCallbackValid,
+      expected_scene_session_id:
+        classification.expected_scene_fingerprint != null
+          ? (newsceneCallbackValid ? activeSceneId : null)
+          : classification.expected_scene_session_id ?? null,
     } as const;
 
     if (classification.intent === "language") {

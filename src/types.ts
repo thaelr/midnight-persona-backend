@@ -147,6 +147,7 @@ export interface AccessDecisionResponse {
   callback_answer_text?: string | null;
   newscene_action?: "yes" | "no" | null;
   expected_scene_session_id?: string | null;
+  newscene_fingerprint?: string | null;
   newscene_callback_valid?: boolean | null;
   reason?: string | null;
   text?: string | null;
