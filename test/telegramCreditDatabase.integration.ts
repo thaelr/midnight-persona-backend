@@ -157,6 +157,21 @@ test('Telegram credit settlement in PostgreSQL',async t=>{
     assert.equal((await click(other,otherSkip)).callback_answer_text,hint);
     assert.equal(await counter(other.tg),1);
 
+    const otherOffer=await service.evaluate({...context(other),interaction_mode:'subscription_offer',
+      subscription_offer_reason:'subscription_command',idempotency_key:randomUUID()});
+    const openCatalog=otherOffer.commerce_capabilities?.controls.subscriptions;
+    assert.ok(openCatalog);
+    const entry=await telegram.loadCallbackToken(openCatalog,other.chat);
+    assert.equal(entry?.action_kind,'commerce_subscriptions');
+    assert.equal(entry?.payload_json?.selected_sku,undefined);
+    const catalog=await click(other,openCatalog);
+    assert.equal(catalog.operation,'subscription_offer_ready');
+    assert.equal(catalog.commerce_capabilities?.selected_purchase,undefined);
+    assert.equal(catalog.commerce_capabilities?.products.filter(p=>p.subscription_tier&&p.credit_payment).length,2);
+    assert.equal(catalog.callback_answer_text,hint);
+    assert.equal(catalog.callback_show_alert,false);
+    assert.equal(await counter(other.tg),2);
+
     const warnings:unknown[]=[];
     const unavailable=scenario.mock.method(telegram,'claimTelegramCreditTopupHint',async()=>{throw new Error('fixture database failure');});
     const checkout=await click(other,otherSkip,otherSkip,other.tg,{warn(details){warnings.push(details);}});
@@ -164,7 +179,7 @@ test('Telegram credit settlement in PostgreSQL',async t=>{
     assert.equal(checkout.callback_answer_text,'');
     assert.ok(checkout.credit_payment);
     assert.equal(warnings.length,1);
-    assert.equal(await counter(other.tg),1);
+    assert.equal(await counter(other.tg),2);
 
     const concurrent=randomInt(5100000000,5500000000);
     const claims=await Promise.all(Array.from({length:12},()=>telegram.claimTelegramCreditTopupHint(concurrent)));

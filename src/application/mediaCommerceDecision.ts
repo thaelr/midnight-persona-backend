@@ -58,7 +58,7 @@ type SubscriptionCatalogPlan = ReturnType<typeof resolveSubscriptionPlans>[numbe
 const FREE_CALLBACK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 type TelegramCreditPlan = {sku:string; amount_crd?:number|null; original_amount_crd?:number|null; promo_key_crd?:string|null};
 const explicitPaymentReveal = Symbol('explicitPaymentReveal');
-type LocalizedDecision = MediaCommerceDecisionResponse & {[explicitPaymentReveal]?: true};
+type LocalizedDecision = MediaCommerceDecisionResponse & {[explicitPaymentReveal]?: true | 'subscription_catalog'};
 const photoClickInvoiceToken = (offerToken: string) => 'photo-unlock-click:' + offerToken;
 
 function replaceCount(template: string, count: number): string {
@@ -417,9 +417,15 @@ export class MediaCommerceDecisionService {
             && product.purchase_variant === selected.purchase_variant && product.purchase_context === selected.purchase_context
             && !product.gift_available)?.credit_payment
           : undefined;
+      const isAvailableCredit = (option: CommerceProduct['credit_payment']) =>
+        Boolean(option?.callback_data && option.source === 'crd' && option.currency === 'CRD'
+          && normalizePositiveInteger(option.amount) != null);
+      const hasCredit = revealed === 'subscription_catalog'
+        ? response.operation === 'subscription_offer_ready' && response.telegram_credit_ui?.catalog_currency !== 'stars'
+          && caps?.products.some(product => product.subscription_tier && isAvailableCredit(product.credit_payment))
+        : isAvailableCredit(credit);
       const hint = getMediaUxCopy().commerce_ui?.credit_topup_hint;
-      if (!hint || !credit?.callback_data || credit.source !== 'crd' || credit.currency !== 'CRD'
-        || normalizePositiveInteger(credit.amount) == null || !this.repository.claimTelegramCreditTopupHint) return reply;
+      if (!hint || !hasCredit || !this.repository.claimTelegramCreditTopupHint) return reply;
 
       // n8n unwraps transport prefixes for token lookup. Require the same button
       // in the original private callback, including when n8n prepares a panel internally.
@@ -2578,8 +2584,10 @@ base={
     }
     if(['commerce_scene','commerce_back','commerce_pay','commerce_account_pay','commerce_photo_pay','commerce_subscriptions','commerce_ui_refresh','video_request','video_pass_options'].includes(actionKind??'')){
       const response = await this.commerceCallback(callbackBase,payload,actionKind!,input);
-      const revealed = actionKind === 'commerce_pay' || actionKind === 'commerce_account_pay' || actionKind === 'commerce_photo_pay'
-        || (actionKind === 'commerce_subscriptions' && typeof payload.selected_sku === 'string');
+      if (actionKind === 'commerce_subscriptions') {
+        return {...response,[explicitPaymentReveal]:typeof payload.selected_sku === 'string' ? true : 'subscription_catalog'};
+      }
+      const revealed = actionKind === 'commerce_pay' || actionKind === 'commerce_account_pay' || actionKind === 'commerce_photo_pay';
       return revealed ? {...response,[explicitPaymentReveal]:true} : response;
     }
 
