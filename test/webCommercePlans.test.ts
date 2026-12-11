@@ -65,8 +65,9 @@ test("package prices and credits are exact per provider; custom top-up rounds on
     [500,50,550,'4.99'],[1000,200,1200,'9.99'],[2000,500,2500,'19.99'],[5000,2000,7000,'49.99'],
   ]);
   assert.deepEqual(quotes.sbp!.packages.map(pack=>pack.price.amount),['399','799','1599','3999']);
-  assert.equal(quotes.nowpayments!.currency,'USDT');
-  assert.deepEqual(quotes.paymentwings!.packages,packages.map(pack=>({...pack,price:{...pack.price,currency:'USD'}})));
+  assert.equal(quotes.nowpayments!.currency,'USD');
+  assert.ok(packages.every(pack=>pack.price.currency==='USD'));
+  assert.deepEqual(quotes.paymentwings!.packages,packages);
   for(const provider of settings.topupProviders) {
     for(const pack of quotes[provider]!.packages) {
       const order=topupQuote(pack.base_credits,provider,[...settings.topupProviders],'package');
@@ -81,7 +82,7 @@ test("package prices and credits are exact per provider; custom top-up rounds on
   }
   assert.equal(topupQuote(500,'nowpayments',['nowpayments']).currency,'USD');
   for (const [provider,currency,amount,credits] of [
-    ['sbp','RUB','99',124],['nowpayments','USDT','1.99',199],['paymentwings','USD','4.99',499],['paymentwings','USD','5',500],
+    ['sbp','RUB','99',124],['nowpayments','USD','1.99',199],['paymentwings','USD','4.99',499],['paymentwings','USD','5',500],
   ] as const) {
     const quote=topupQuote(undefined,provider,[provider],'custom',{amount,currency});
     assert.equal(Number(quote.amount),Number(amount));
@@ -89,7 +90,7 @@ test("package prices and credits are exact per provider; custom top-up rounds on
     assert.deepEqual([quote.payload?.base_credits,quote.payload?.bonus_credits],[credits,0]);
   }
   assert.throws(()=>topupQuote(undefined,'sbp',['sbp'],'custom',{amount:'99.50',currency:'RUB'}),{code:'invalid_topup_amount'});
-  assert.throws(()=>topupQuote(undefined,'nowpayments',['nowpayments'],'custom',{amount:'1.98',currency:'USDT'}),{code:'invalid_topup_amount'});
+  assert.throws(()=>topupQuote(undefined,'nowpayments',['nowpayments'],'custom',{amount:'1.98',currency:'USD'}),{code:'invalid_topup_amount'});
   assert.throws(()=>topupQuote(99,'sbp',['sbp']),{code:'invalid_topup_quantity'});
 });
 
