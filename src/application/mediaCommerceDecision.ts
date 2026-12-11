@@ -2126,6 +2126,7 @@ base={
       invoice_link: normalizeString(input.invoice_link),
       panel_text: normalizeString(input.panel_text),
       panel_entities_json: parseJsonArray(input.panel_entities_json) ?? [],
+      posted_offer_callback_tokens: input.posted_offer_callback_tokens,
     });
 
     return {
@@ -2380,6 +2381,10 @@ base={
       if (response.operation === 'noop') return response;
       response=await this.creditAccessReceipt(response,payload);
       await this.creditDelivery.remember(ref,lease,response);
+    }
+    if (action.payment_kind === 'photo' && response.operation === 'edit_photo') {
+      const reason = await this.creditDelivery.reviewSupersededPhoto(ref,lease);
+      if (reason) return {...original,operation:'noop',reason};
     }
     return {...response, callback_query_id:base.callback_query_id, telegram_chat_id:ref.telegram_chat_id,
       telegram_credit_receipt:{purchase_id:ref.purchase_id,lease}};

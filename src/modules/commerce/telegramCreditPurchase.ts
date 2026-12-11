@@ -9,6 +9,7 @@ import { getEntitlements, hasSceneFeatureGift } from '../access/webEntitlements.
 import { baseConflictsWithFull, eligibleWebUpgrade } from '../access/webUpgradeEligibility.js';
 import { calculateMediaPriceRequired, hasSceneAccess, hasVideoAccess, hasVideoGift } from '../access/actionEligibility.js';
 import { resolveWebProductPlans, webProductPrice } from '../products/webProductPlans.js';
+import { getRequestContext } from '../../requestContext.js';
 
 type Connection = typeof sql;
 type Reader = Pick<Connection,'unsafe'>;
@@ -18,7 +19,11 @@ export type TelegramCreditDebit = TelegramCreditPurchase & {balance:number;debit
 
 const numberOrNull = (value:unknown) => value == null ? null : Number(value);
 const textOrNull = (value:unknown) => typeof value==='string' && value.length ? value : null;
-const stale = () => new WebError(409,'stale_offer');
+function quoteRejected(reason: string, code: 'stale_offer' | 'price_changed' = 'stale_offer') {
+ const request = getRequestContext();
+ if(request)console.info(JSON.stringify({event:'telegram_credit_offer_rejected',request_id:request.requestId,code,reason}));
+ return new WebError(409,code);
+}
 const purchaseFields = `p.purchase_id,p.payment_token,p.chat_id,p.quote->>'callback_token' AS callback_token,
  p.quote->>'telegram_chat_id' AS telegram_chat_id,p.quote->>'panel_id' AS target_message_id`;
 const fromRow=(p:Record<string,any>):TelegramCreditPurchase=>({
@@ -51,24 +56,28 @@ async function currentQuote(db:Connection, input:TelegramCreditIntent, chat:Reco
  const repo=new MediaCommerceRepository(db), videos=new VideoCommerceRepository(db);
  const plans=await resolveWebProductPlans(repo,videos,input.chat_id,'telegram');
  const feature=payload.feature_key, plan=plans.find(p=>p.sku===payload.sku);
- if(!plan || (plan.kind==='feature' && plan.feature_key!==feature) ||
+ if(!plan)throw quoteRejected('sku_unavailable');
+ if((plan.kind==='feature' && plan.feature_key!==feature) ||
     (plan.kind==='photo' && feature!=='photo_unlock') ||
-    (plan.kind==='subscription' && plan.subscription_tier!==feature))throw stale();
+    (plan.kind==='subscription' && plan.subscription_tier!==feature))throw quoteRejected('feature_mismatch');
  const scene=callback.scene_session_id;
- if(scene && scene!==chat.active_scene_session_id)throw stale();
- if(plan.kind!=='subscription' && (!scene || !chat.is_active))throw stale();
+ if(scene && scene!==chat.active_scene_session_id)throw quoteRejected('scene_changed');
+ if(plan.kind!=='subscription' && (!scene || !chat.is_active))throw quoteRejected('scene_inactive');
  const rights=await getEntitlements(db,chat.owner_id);
  const upgrade=plan.kind==='subscription' ? eligibleWebUpgrade(plan,rights) : null;
  if(plan.kind==='subscription'){
-  if(plan.subscription_tier==='full' && !config.MEDIA_VIDEO_ENABLED)throw stale();
+  if(plan.subscription_tier==='full' && !config.MEDIA_VIDEO_ENABLED)throw quoteRejected('full_unavailable');
   const change=payload.subscription_change??'renew';
-  if(baseConflictsWithFull(plan.subscription_tier,rights.full_active) ||
-     (change==='upgrade')!==Boolean(upgrade) || (change==='upgrade' && upgrade?.base_sku!==payload.upgrade_base_sku) ||
-     plan.subscription_days!==Number(payload.subscription_days??payload.duration_days))throw stale();
+  if(baseConflictsWithFull(plan.subscription_tier,rights.full_active))throw quoteRejected('full_already_active');
+  if((change==='upgrade')!==Boolean(upgrade) || (change==='upgrade' && upgrade?.base_sku!==payload.upgrade_base_sku))
+   throw quoteRejected('subscription_upgrade_changed');
+  if(plan.subscription_days!==Number(payload.subscription_days??payload.duration_days))
+   throw quoteRejected('subscription_duration_changed');
  }
  const price=webProductPrice(plan,'CRD',upgrade);
- if(!price.amount || price.amount!==payload.quoted_crd ||
-    (payload.original_amount_crd??null)!==price.originalAmount || (payload.promo_key_crd??null)!==price.promoKey)throw new WebError(409,'price_changed');
+ if(!price.amount || price.amount!==payload.quoted_crd)throw quoteRejected('credit_amount_changed','price_changed');
+ if((payload.original_amount_crd??null)!==price.originalAmount)throw quoteRejected('original_amount_changed','price_changed');
+ if((payload.promo_key_crd??null)!==price.promoKey)throw quoteRejected('promotion_changed','price_changed');
  const requested=textOrNull(payload.requested_photo_uuid??payload.current_uuid??payload.source_photo);
  const signature=textOrNull(payload.media_signature);
  const panel=input.target_message_id;
@@ -78,21 +87,23 @@ async function currentQuote(db:Connection, input:TelegramCreditIntent, chat:Reco
  if(feature==='scene_unlock' && sceneRights && hasSceneAccess(sceneRights))throw new WebError(409,'feature_already_available');
  if(plan.kind==='photo' || feature==='video_unlock' || feature==='video_pass'){
   const video=await videos.context({chat_id:input.chat_id,scene_session_id:scene,panel_message_id:panel,requested_photo_uuid:requested,media_signature:signature});
-  if(!video.scene_active)throw stale();
-  if(requested && video.panel_photo_uuid!==requested)throw stale();
+  if(!video.scene_active)throw quoteRejected('media_scene_inactive');
+  if(requested && video.panel_photo_uuid!==requested)throw quoteRejected('panel_photo_changed');
   if(plan.kind==='photo'){
    const stats=await repo.loadOfferStats({chat_id:input.chat_id,scene_session_id:scene,turn_no:callback.turn_no,scene_turn_no:callback.scene_turn_no,
     media_signature:signature,base_price_xtr:plan.amount_xtr??1,should_offer:true});
-   if(!signature||!stats.unseen_available || (gifts?.free_photo_unlocks??0)>0 || (sceneRights && hasSceneAccess(sceneRights)) ||
+   if(!signature || !stats.unseen_available)throw quoteRejected('photo_unavailable');
+   if((gifts?.free_photo_unlocks??0)>0 || (sceneRights && hasSceneAccess(sceneRights)) ||
      calculateMediaPriceRequired({subscription_active:stats.subscription_active,scene_access_active:stats.scene_access_active,
-       free_photos_today:(stats.free_photos_today??0)+(stats.pending_free_photos??0),base_price_xtr:plan.amount_xtr??1})===0)throw stale();
+       free_photos_today:(stats.free_photos_today??0)+(stats.pending_free_photos??0),base_price_xtr:plan.amount_xtr??1})===0)
+    throw quoteRejected('photo_access_changed');
   }else{
    if(hasVideoAccess(video) || (video.panel_delivered && (feature==='video_unlock' || payload.purchase_context==='access_and_video')))
     throw new WebError(409,'video_already_available');
    if((feature==='video_unlock'||payload.video_id!=null) && (!video.video || video.video.video_id!==payload.video_id ||
-      (payload.source_photo_uuid!=null && video.video.source_photo_uuid!==payload.source_photo_uuid)))throw stale();
+      (payload.source_photo_uuid!=null && video.video.source_photo_uuid!==payload.source_photo_uuid)))throw quoteRejected('clip_changed');
    if(feature==='video_pass' && ((plan.purchase_variant??null)!==(payload.purchase_variant??null) ||
-     (plan.paid_scene_unlock_token??null)!==(payload.paid_scene_unlock_token??null)))throw stale();
+     (plan.paid_scene_unlock_token??null)!==(payload.paid_scene_unlock_token??null)))throw quoteRejected('scene_pass_variant_changed');
   }
  }
  const action=plan.kind==='photo'?'photo_payment':plan.kind==='feature'?'feature_payment':'subscription_payment';
@@ -113,7 +124,7 @@ export async function debitTelegramCredits(query:Connection,input:TelegramCredit
    WHERE p.channel='telegram' AND app_private.account_owner(p.user_id)=$1 AND p.quote->>'callback_token'=$2`,[owner,input.callback_token]);
   if(previous){
    const purchase=fromRow(previous);
-   if(purchase.chat_id!==input.chat_id || purchase.target_message_id!==input.target_message_id || purchase.telegram_chat_id!==input.telegram_chat_id)throw stale();
+   if(purchase.chat_id!==input.chat_id || purchase.target_message_id!==input.target_message_id || purchase.telegram_chat_id!==input.telegram_chat_id)throw quoteRejected('receipt_target_mismatch');
    if(previous.credit_review || previous.error_code || !['paid','fulfilled','fulfillment_pending'].includes(previous.status))throw new WebError(409,'payment_requires_review');
    return {...purchase,balance:wallet.balance,debited:false,already_paid:true};
   }
@@ -125,14 +136,15 @@ export async function debitTelegramCredits(query:Connection,input:TelegramCredit
   if(!consent)throw new WebError(403,'consent_required');
   const [callback]=await queryRows(tx,`SELECT * FROM public.interaction_tokens WHERE token=$1 AND chat_id=$2 AND kind='button_callback' AND action_kind='commerce_credit_pay'
     AND status='active' AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR UPDATE`,[input.callback_token,input.chat_id]);
-  if(!callback)throw stale();
+  if(!callback)throw quoteRejected('callback_unavailable');
   const payload=callback.payload_json as Record<string,unknown>;
-  if(Number(payload.telegram_chat_id)!==input.telegram_chat_id)throw stale();
+  if(Number(payload.telegram_chat_id)!==input.telegram_chat_id)throw quoteRejected('telegram_chat_mismatch');
   const [originalActor]=await queryRows(tx,'SELECT app_private.account_owner($1::varchar) AS owner',[textOrNull(payload.user_id)]);
   if(originalActor?.owner!==owner)throw new WebError(403,'credit_account_conflict');
   const panel=numberOrNull(payload.target_message_id);
   if(panel!==input.target_message_id && !(panel===null && ['subscription','daily_messages'].includes(String(payload.surface)) && payload.offer_id!=null &&
-   payload.offer_id===chat.active_subscription_offer_id && Number(chat.active_subscription_offer_message_id)===input.target_message_id))throw stale();
+   payload.offer_id===chat.active_subscription_offer_id && Number(chat.active_subscription_offer_message_id)===input.target_message_id))
+   throw quoteRejected(panel!==null ? 'panel_mismatch' : payload.offer_id!=null ? 'active_offer_mismatch' : 'panel_unbound');
   const {plan,price,action,requested,signature,scene}=await currentQuote(tx,input,{...chat,owner_id:owner},callback);
   const id=randomUUID(), token='tg_crd_'+randomUUID();
   const frozen={...payload,source:'telegram',user_id:owner,purchase_id:id,idempotency_key:id,callback_token:input.callback_token,chat_id:input.chat_id,action_kind:action,

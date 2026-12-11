@@ -195,14 +195,60 @@ test('Telegram credit settlement in PostgreSQL',async t=>{
     await db`UPDATE public.interaction_tokens SET payload_json=payload_json || jsonb_build_object('telegram_delivery_until',now()+interval '2 minutes') WHERE token=${p.payment_token}`;
     assert.ok(!(await telegram.pendingTelegramCreditFulfillments(100)).some(w=>w.purchase_id===p.purchase_id));
   });
-  await t.test('insufficient balance and changed quote roll back all purchase and token writes',async()=>{
+  await t.test('insufficient balance and changes to any CRD quote field roll back all purchase and token writes',async t=>{
     const {InsufficientCreditsError}=await import('../src/web/types.js');
+    const {runWithRequestContext}=await import('../src/requestContext.js');
     const f=await setup(15),q=await intent(f);
     await assert.rejects(telegram.debitTelegramCredits(q),error=>error instanceof InsufficientCreditsError && error.required===70 && error.current===15);
-    const stale=await intent(f,'scene_unlock',{quoted_crd:1});await assert.rejects(telegram.debitTelegramCredits(stale),/price_changed/);
+    const logs=t.mock.method(console,'info',()=>{});
+    const reasons=['credit_amount_changed','original_amount_changed','promotion_changed'];
+    for(const fields of [{quoted_crd:1},{original_amount_crd:71},{promo_key_crd:'expired-promotion'}]){
+      const changed=await intent(f,'scene_unlock',fields);
+      await assert.rejects(runWithRequestContext({requestId:'fixture-price'},()=>telegram.debitTelegramCredits(changed)),{code:'price_changed'});
+    }
+    assert.deepEqual(logs.mock.calls.map(call=>JSON.parse(call.arguments[0]).reason),reasons);
     assert.equal(await spend(f),0);
     assert.equal(Number((await db`SELECT count(*) n FROM public.interaction_tokens WHERE chat_id=${f.chat} AND kind='invoice_payload'`)[0]!.n),0);
     assert.equal(Number((await db`SELECT count(*) n FROM app_private.web_purchases WHERE chat_id=${f.chat}`)[0]!.n),0);
+  });
+  await t.test('Web fulfillment after offer creation invalidates the old Telegram quote before debit',async t=>{
+    const {runWithRequestContext}=await import('../src/requestContext.js');
+    const f=await setup(),identity=await webIdentity(f),oldTelegramOffer=await intent(f,'base');
+    const quote=await buildWebQuote(web,(_,id)=>resolveWebProductPlans(telegram,videos,id),f.user,
+      {sku:'tg_crd_full',settlement:'credits'});
+    const {purchase}=await web.createOrGet(f.user,randomUUID(),randomUUID(),quote,'credits',identity);
+    assert.equal((await web.fulfill(purchase.purchase_id)).status,'fulfilled');
+    const logs=t.mock.method(console,'info',()=>{});
+    await assert.rejects(runWithRequestContext({requestId:'fixture-web-first'},
+      ()=>telegram.debitTelegramCredits(oldTelegramOffer)),{code:'stale_offer'});
+    assert.deepEqual(JSON.parse(logs.mock.calls[0]!.arguments[0]),{
+      event:'telegram_credit_offer_rejected',request_id:'fixture-web-first',code:'stale_offer',reason:'full_already_active',
+    });
+    assert.equal(await spend(f),1);
+    assert.equal((await db`SELECT count(*)::int AS count FROM app_private.web_purchases WHERE user_id=${f.user} AND channel='telegram'`)[0]!.count,0);
+  });
+  await t.test('a committed Scene Unlock debit survives a scene switch and enters review without granting the next scene',async()=>{
+    const f=await setup(),paid=await telegram.debitTelegramCredits(await intent(f));
+    const next=randomUUID();
+    await db.begin(async tx=>{
+      await tx`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i)
+        VALUES(${f.chat},${next},'roleplay',1)`;
+      await tx`UPDATE public.chat_state SET active_scene_session_id=${next} WHERE chat_id=${f.chat}`;
+    });
+    const [{MediaCommerceDecisionService},{TelegramCreditDelivery}]=await Promise.all([
+      import('../src/application/mediaCommerceDecision.js'),import('../src/modules/commerce/telegramCreditDelivery.js')]);
+    const service=new MediaCommerceDecisionService(telegram,undefined,null,videos,undefined,
+      {async getTelegramCopy(){return testTelegramUxCopy;}},new TelegramCreditDelivery(runtime));
+    const recovery=await service.evaluate({interaction_mode:'recover_credit_purchase',credit_purchase_id:paid.purchase_id});
+    assert.equal(recovery.operation,'noop');assert.equal(recovery.reason,'scene_not_active');
+    const [state]=await db`SELECT p.status,p.error_code,t.status AS token_status
+      FROM app_private.web_purchases p JOIN public.interaction_tokens t ON t.token=p.payment_token
+      WHERE p.purchase_id=${paid.purchase_id}`;
+    assert.deepEqual(state,{status:'paid',error_code:'scene_not_active',token_status:'paid'});
+    assert.equal((await db`SELECT count(*)::int AS count FROM public.chat_scene_sessions
+      WHERE chat_id=${f.chat} AND scene_access_payment_token=${paid.payment_token}`)[0]!.count,0);
+    assert.equal(await spend(f),1);
+    assert.ok(!(await telegram.pendingTelegramCreditFulfillments()).some(x=>x.purchase_id===paid.purchase_id));
   });
   await t.test('pending Stars blocks CRD after confirmation; a late Stars payment remains paid for review',async()=>{
     const first=await setup(),early=await stars(first);assert.ok(await confirm(first,early));
@@ -231,20 +277,26 @@ test('Telegram credit settlement in PostgreSQL',async t=>{
     assert.equal(await spend(f),2);
   });
   await t.test('a Telegram transport with no selected character or scene can settle and activate an account subscription',async()=>{
-    const tg=randomInt(1100000000,1800000000),chat=tg+2000000000,offer=randomUUID(),token='btn_'+randomUUID().replaceAll('-','');
+    const tg=randomInt(1100000000,1800000000),chat=tg+2000000000,offer=randomUUID();
     const [owner]=await db`INSERT INTO public.users(display_name) VALUES ('Telegram account subscription fixture') RETURNING user_id`;
     const user=String(owner!.user_id);
     await db`INSERT INTO public.user_identities(user_id,provider,external_id) VALUES (${user},'telegram',${String(tg)})`;
     await db`INSERT INTO public.chat_state(chat_id,source,source_user_id,user_id,terms_accepted_at)
       VALUES (${chat},'telegram',${tg},${user},now())`;
     await db`SELECT app_private.credit_append(${user},100::bigint,'registration',${'fixture:'+user},NULL,NULL,'{}')`;
-    const payload={user_id:user,telegram_chat_id:tg,offer_id:offer,target_message_id:null,surface:'subscription',
-      sku:'tg_crd_sub',feature_key:'base',subscription_days:7,subscription_tier:'base',subscription_change:'renew',
-      quoted_crd:70,original_amount_crd:70};
-    await db`INSERT INTO public.interaction_tokens(token,chat_id,kind,action_kind,payload_json)
-      VALUES(${token},${chat},'button_callback','commerce_credit_pay',${db.json(payload)})`;
-    assert.equal(await telegram.storeSubscriptionOfferMessageId([token],chat,811,'credit'),1);
-    const button={callback_token:token,chat_id:chat,telegram_chat_id:tg,target_message_id:811};
+    const {MediaCommerceDecisionService}=await import('../src/application/mediaCommerceDecision.js');
+    const service=new MediaCommerceDecisionService(telegram,{
+      async createStarsInvoice(input){return {invoice_link:'https://t.me/fixture/'+input.payload};},
+    },null,videos,undefined,{async getTelegramCopy(){return testTelegramUxCopy;}});
+    const issued=await service.evaluate({interaction_mode:'subscription_offer',chat_id:chat,telegram_chat_id:tg,
+      idempotency_key:offer,subscription_offer_reason:'subscription_command',commerce_capabilities_version:1});
+    assert.equal(issued.operation,'subscription_offer_ready');
+    const credit=issued.commerce_capabilities?.products.find(product=>product.sku==='tg_crd_sub')?.credit_payment;
+    assert.ok(credit);
+    assert.equal(credit.amount,70);
+    const button={callback_token:credit.callback_data,chat_id:chat,telegram_chat_id:tg,target_message_id:811};
+    await assert.rejects(telegram.debitTelegramCredits(button),/stale_offer/);
+    assert.equal(await telegram.storeSubscriptionOfferMessageId([credit.callback_data],chat,811,'credit'),1);
     const paid=await telegram.debitTelegramCredits(button);
     assert.equal(paid.balance,30);
     assert.equal(await telegram.activateSubscription({chat_id:chat,payment_token:paid.payment_token,subscription_sku:'tg_crd_sub',subscription_days:7}),1);

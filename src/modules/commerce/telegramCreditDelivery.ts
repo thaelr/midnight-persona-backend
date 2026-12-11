@@ -69,6 +69,31 @@ export class TelegramCreditDelivery {
       [ref.purchase_id,ref.payment_token,ref.chat_id,lease,reason]);
   }
 
+  async reviewSupersededPhoto(ref: TelegramCreditReference, lease: string): Promise<string | null> {
+    // A confirmed panel receipt written after the debit supersedes the saved
+    // edit, even if navigation eventually returns to the same photo.
+    const [row] = await queryRows(this.db, `UPDATE app_private.web_purchases p
+      SET error_code=CASE WHEN c.active_scene_session_id IS DISTINCT FROM t.scene_session_id
+        THEN 'scene_not_active' ELSE 'telegram_photo_panel_changed' END,updated_at=now()
+      FROM public.interaction_tokens t
+      JOIN public.chat_state c ON c.chat_id=t.chat_id
+      LEFT JOIN app_private.video_photo_panels panel ON panel.chat_id=t.chat_id AND panel.panel_id=$5::bigint
+      WHERE `+ownedPurchase+`
+      AND t.action_kind='photo_payment' AND t.payload_json->>'target_message_id'=$5::bigint::text
+      AND t.payload_json->>'telegram_delivery_lease'=$4
+      AND p.status IN ('paid','fulfillment_pending') AND p.error_code IS NULL AND p.credit_review IS NULL
+      AND t.status='paid' AND t.failure_reason IS NULL
+      AND (c.active_scene_session_id IS DISTINCT FROM t.scene_session_id OR panel.updated_at>t.paid_at OR EXISTS (
+        SELECT 1 FROM public.chat_messages m
+        WHERE m.chat_id=t.chat_id AND m.scene_session_id=t.scene_session_id AND m.source='telegram'
+        AND m.event_type IN ('media.photo.viewed.nav','media.photo.unlocked.free','media.photo.unlocked.paid',
+          'media.photo.unlocked.subscription','media.photo.unlocked.scene_pass')
+        AND m.created_at>t.paid_at AND m.payload_json->>'panel_message_id'=$5::bigint::text
+      ))
+      RETURNING p.error_code`,[ref.purchase_id,ref.payment_token,ref.chat_id,lease,ref.target_message_id]);
+    return row?.error_code ?? null;
+  }
+
   async acknowledge(purchaseId: string, token: string, chatId: number, lease: string): Promise<boolean> {
     const rows = await queryRows(this.db, `UPDATE app_private.web_purchases p
       SET status='fulfilled',updated_at=now()

@@ -88,6 +88,7 @@ export const mediaCommerceRequestSchema = z.object({
     .nullable()
     .optional(),
   subscription_credit_tokens: z.array(z.string().regex(/^btn_[0-9a-f]{32}$/u)).max(100).optional(),
+  posted_offer_callback_tokens: z.array(z.string().regex(/^btn_[0-9a-f]{32}$/u)).optional(),
   source: z.string().trim().nullable().optional(),
   commerce_capabilities_version: z.literal(1).optional(),
   ui_origin: z.string().trim().min(1).nullable().optional(),

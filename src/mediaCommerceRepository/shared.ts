@@ -80,6 +80,7 @@ export type SbpCheckoutCreationClaim = {
 };
 
 export type StorePanelInput = SceneTurnRef & {
+  posted_offer_callback_tokens?: string[];
   media_signature: string | null;
   panel_message_id: number | null;
   price_xtr: number;
