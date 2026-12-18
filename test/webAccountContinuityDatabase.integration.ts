@@ -124,6 +124,39 @@ test('HTTP account continuity with verified Supabase responses and real PostgreS
     assert.equal((await profile(email)).json().message_quota.used,21);
   });
 
+  await t.test('Fast shares the final free slot across Web and Telegram without promising a registration bonus',async()=>{
+    const headers = guest(), owner = (await bootstrap(headers)).json().user_id;
+    await acceptConsents(headers);
+    const scene = randomUUID();
+    const [chat] = await db`INSERT INTO public.chat_state(user_id,source,character_i,selected_character_i,active_scene_session_id)
+      VALUES(${owner},'web',1,1,${scene}) RETURNING chat_id,chat_code`;
+    const chatId = Number(chat!.chat_id), code = String(chat!.chat_code);
+    await db`INSERT INTO public.chat_scene_sessions(chat_id,scene_session_id,scene_mode,character_i)
+      VALUES(${chatId},${scene},'fast',1)`;
+    assert.equal(await media.getTelegramWebContinuationUrl(chatId,owner),null);
+    const access = new ChatAccessRepository(db);
+    const telegram = (key = randomUUID()) => access.admitMessage(owner,chatId,key,'Europe/Moscow',10);
+    for (let i=0;i<14;i++) assert.equal((await send(headers,code)).statusCode,202);
+    await db`INSERT INTO public.chat_turns(chat_id,scene_session_id,n,sent_at,scene_hint_out)
+      VALUES(${chatId},${scene},1,clock_timestamp(),'{"distance":"sex"}')`;
+    const id = randomUUID();
+    const receipt = await telegram(id);
+    assert.equal(receipt.allowed,true);
+    assert.equal(receipt.limit,17);
+    assert.equal((await send(headers,code)).statusCode,202);
+    const [webResult,telegramResult] = await Promise.all([send(headers,code),telegram()]);
+    assert.equal(webResult.statusCode,telegramResult.allowed ? 429 : 202);
+    const denied = await send(headers,code);
+    assert.equal(denied.statusCode,429);
+    assert.deepEqual(denied.json(),{error:'turn_limit',details:{used:17,limit:17,registered_limit:17,registration_available:false}});
+    assertWebContract('Error',denied.json());
+    assert.equal((await telegram()).allowed,false);
+    assert.equal((await telegram(id)).allowed,true);
+    assert.equal((await profile(headers)).json().message_quota.used,17);
+    await db`UPDATE public.users SET subscription_sku='neutral',subscription_until=now()+interval '1 day' WHERE user_id=${owner}`;
+    assert.equal((await telegram()).allowed,true);
+  });
+
   for (const method of ['google','telegram'] as const) {
     await t.test(`a guest links ${method} and a new verified session reopens its original account`,async()=>{
       const id=randomUUID(), anonymous=guest(id), first=(await bootstrap(anonymous)).json();

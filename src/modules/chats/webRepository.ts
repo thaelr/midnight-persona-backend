@@ -107,7 +107,11 @@ export class WebRepository implements WebRepositoryContract, WebDeliveryStore {
   if(action==='message'){
    const limits = config.DAILY_FREE_LIMITS_JSON;
    const admitted=await admitMessage(db,userId,Number(c.chat_id),'web',eventId,config.BUSINESS_TIME_ZONE,webMessageLimit(identity,limits));
-   if(!admitted.allowed)throw new WebError(429,'turn_limit',webMessageQuota(identity,admitted.turnsToday,limits));
+   if(!admitted.allowed){
+    // Registering cannot extend the account-wide Fast allowance.
+    const effectiveLimits=admitted.fast ? {messages:admitted.limit} : limits;
+    throw new WebError(429,'turn_limit',webMessageQuota(identity,admitted.turnsToday,effectiveLimits));
+   }
   }
   const standardOpening=action==='scene_start'||action==='reset';
   const photoPolicy=standardOpening?(config.webCredits.enabled?{credit_photo_policy:true as const}:{daily_photo_limit:config.DAILY_FREE_LIMITS_JSON.photos}):{};

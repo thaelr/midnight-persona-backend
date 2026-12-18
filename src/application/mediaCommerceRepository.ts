@@ -1,5 +1,6 @@
 import { loadAccountLanguage } from '../modules/accounts/mediaAccountLanguage.js';
 import { authorizeDailyPhoto } from '../modules/access/dailyPhoto.js';
+import { FAST_SESSION_SQL, loadChatMessageQuota } from '../modules/access/messageQuota.js';
 import { recordAbTestDelivered } from '../modules/experiments/deliveredEvent.js';
 import { loadAbTestAssignment, storeAbTestAssignment } from '../modules/experiments/experimentRepository.js';
 import { activateSubscription, activateSceneAccess, loadSceneAccessStatus, loadFreeCredits, redeemFreeFastSceneSkip, redeemFreeSceneUnlock, redeemFreePhotoUnlock } from '../modules/access/accessRepository.js';
@@ -73,12 +74,22 @@ export class MediaCommerceRepository {
     return pendingTelegramCreditFulfillments(this.query, limit);
   }
 
+  loadTelegramMessageQuota(userId: string, chatId: number) {
+    return loadChatMessageQuota(this.query, userId, chatId, config.BUSINESS_TIME_ZONE, config.DAILY_FREE_LIMITS_JSON.messages);
+  }
+
   async getTelegramWebContinuationUrl(chatId: number, userId: string | null): Promise<string | null> {
     if (!userId || !config.WEB_PUBLIC_ORIGIN) return null;
-    const [chat] = await this.query<{chat_code:string}[]>`
-      SELECT chat_code FROM public.chat_state
-      WHERE chat_id=${chatId} AND user_id=${userId} AND character_i IS NOT NULL AND is_active
-    `;
+    // The handoff promises a higher Web limit. Fast has the same cap in both
+    // channels, including when the user returns to the original offer.
+    const [chat] = await this.query.unsafe<{chat_code:string}[]>(`
+      SELECT c.chat_code FROM public.chat_state c
+      WHERE c.chat_id=$1 AND c.user_id=$2 AND c.character_i IS NOT NULL AND c.is_active
+        AND NOT EXISTS (
+          SELECT 1 FROM public.chat_scene_sessions s
+          WHERE s.chat_id=c.chat_id AND s.scene_session_id=c.active_scene_session_id AND ${FAST_SESSION_SQL}
+        )
+    `, [chatId, userId]);
     if (!chat || !/^c[a-z0-9]{7}$/.test(chat.chat_code)) return null;
     const url = new URL(config.WEB_PUBLIC_ORIGIN);
     url.searchParams.set('entry','telegram');

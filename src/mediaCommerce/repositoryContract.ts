@@ -19,6 +19,7 @@ export type MediaRepository = Pick<
   | "activateSubscription"
   | "activateSceneAccess"
   | "loadSceneAccessStatus"
+  | "loadTelegramMessageQuota"
   | "loadFreeCredits"
   | "redeemFreeFastSceneSkip"
   | "redeemFreeSceneUnlock"
