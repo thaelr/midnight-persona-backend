@@ -152,6 +152,7 @@ async function withMaintenanceConfig<T>(
 }
 
 type MockRepository = {
+  loadTelegramMessageQuota: (userId: string, chatId: number) => Promise<{used: number; limit: number; fast: boolean}>;
   getTelegramWebContinuationUrl?: (chatId:number,userId:string|null)=>Promise<string|null>;
   authorizeDailyPhoto: () => Promise<{mode:'free',dispatchBy:string}>;
   loadAccountLanguage?: (
@@ -879,6 +880,9 @@ function createRepository(
   const storedInvoiceRows = new Map<string, StoredInvoiceToken>();
 
   const repository: MockRepository = {
+    async loadTelegramMessageQuota() {
+      return {used: 10, limit: config.DAILY_FREE_LIMITS_JSON.messages, fast: false};
+    },
     async authorizeDailyPhoto() { return {mode:'free',dispatchBy:new Date(Date.now()+90000).toISOString()}; },
     async loadOfferStats() {
       return buildOfferStats();
@@ -1362,6 +1366,7 @@ function createRepository(
       undefined,
       localization,
     ),
+    storedInvoiceRows,
     calls,
   };
 }
@@ -5922,6 +5927,46 @@ test("subscription_offer uses localized command and daily-limit copy when AB cop
 
   assert.equal(command.text, "EN localized command offer");
   assert.equal(daily.text, "EN localized daily offer");
+});
+
+test("Fast daily offer and subscription invoices use the account quota, not incoming counters", async () => {
+  const copy = structuredClone(testTelegramUxCopy);
+  copy.subscription.daily_limit_offer = "{turns_today}/{turn_limit} · {turn_limit_reset_text}";
+  let reads = 0;
+  const { service, storedInvoiceRows } = createRepository({
+    async loadSceneAccessStatus() {
+      return {
+        chat_id: 101, user_id: "quota-owner", scene_session_id: "scene-1", active_scene_session_id: "scene-1",
+        subscription_active: false, scene_access_active: false, scene_is_active: true,
+      };
+    },
+    async loadTelegramMessageQuota(userId, chatId) {
+      reads++;
+      assert.equal(userId, "quota-owner");
+      assert.equal(chatId, 101);
+      return { used: 17, limit: 17, fast: true };
+    },
+  }, {}, {}, { async getTelegramCopy() { return copy; } });
+  const request = buildRequest({
+    interaction_mode: "subscription_offer", idempotency_key: "fast-daily",
+    subscription_offer_reason: "daily_turn_limit", turn_limit: 999, turns_today: 1,
+  });
+  const daily = await service.evaluate(request);
+  assert.equal(daily.turn_limit, 17);
+  assert.equal(daily.turns_today, 17);
+  assert.equal(daily.text, "17/17 · 00:00 МСК");
+  assert.equal(daily.commerce_ui?.return_context.text, daily.text);
+  assert.ok(daily.subscription_invoice_tokens?.length);
+  for (const token of daily.subscription_invoice_tokens) {
+    const payload = storedInvoiceRows.get(token)?.payload_json;
+    assert.equal(payload?.turn_limit, 17);
+    assert.equal(payload?.turns_today, 17);
+  }
+  const command = await service.evaluate({
+    ...request, idempotency_key: "fast-command", subscription_offer_reason: "subscription_command",
+  });
+  assert.equal(command.text, copy.subscription.command_offer);
+  assert.equal(reads, 1);
 });
 
 test('daily messages issue only the canonical Web handoff, with copy matching the available scene action',async()=>{

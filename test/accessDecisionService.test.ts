@@ -2,6 +2,7 @@ import {setMediaPlanFixture} from './support/commerceConfig.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import type { ChatAccessRepository } from "../src/application/chatAccessRepository.js";
 import type { TelegramLanguage } from "../src/telegramLanguage.js";
 import type { AccessContext, AccessDecisionRequest } from "../src/types.js";
 import { installTestEnv, testTelegramUxCopy } from "./testEnv.js";
@@ -102,7 +103,7 @@ type DismissCall = {
 
 type MockRepository = {
   recordTelegramAcquisition: (telegramUserId: number, startParam: string) => Promise<void>;
-  admitMessage: (userId: string, chatId: number, messageKey: string, timeZone: string, limit: number) => Promise<{allowed: boolean; turnsToday: number; subscriptionActive: boolean; sceneAccessActive: boolean}>;
+  admitMessage: ChatAccessRepository["admitMessage"];
   calls: RepositoryCall[];
   languageCalls: LanguageCall[];
   navigationCalls: Array<NavigationCall | ResumeNavigationCall>;
@@ -237,7 +238,7 @@ function createService(
     navigationCalls,
     dismissCalls,
     async recordTelegramAcquisition() {},
-    async admitMessage(_userId, _chatId, _messageKey, _timeZone, limit) { return { allowed: context.subscription_active || context.scene_access_active || context.turns_today < limit, turnsToday: context.turns_today, subscriptionActive: context.subscription_active, sceneAccessActive: context.scene_access_active }; },
+    async admitMessage(_userId, _chatId, _messageKey, _timeZone, limit) { return { limit, fast: false, allowed: context.subscription_active || context.scene_access_active || context.turns_today < limit, turnsToday: context.turns_today, subscriptionActive: context.subscription_active, sceneAccessActive: context.scene_access_active }; },
     async ensureAndLoadAccessContext(
       chatId,
       source,
@@ -850,6 +851,20 @@ test("returns subscription offer when daily limit is exhausted on message 21", a
   assert.equal(result.scene_turn_no, 3);
 });
 
+test("Telegram reports the effective Fast quota on both sides of the boundary", async () => {
+  const {service, repository} = createService(buildAccessContext());
+  for (const allowed of [true, false]) {
+    repository.admitMessage = async () => ({
+      allowed, limit: 17, fast: true, turnsToday: 17, subscriptionActive: false, sceneAccessActive: false,
+    });
+    const result = await service.evaluate(buildRequest());
+    assert.equal(result.allowed, allowed);
+    assert.equal(result.turn_limit, 17);
+    assert.equal(result.turns_today, 17);
+    assert.equal(result.reason, allowed ? "within_daily_limit" : "daily_turn_limit_reached");
+  }
+});
+
 test("returns allow_scene when current scene is unlocked", async () => {
   const { service } = createService(
     buildAccessContext({
@@ -1287,7 +1302,7 @@ test("rejects legacy unbound reset callbacks", async () => {
 const fingerprintSceneIds = [
   "scene-character-2",
   "fast_scene_skip:tg_crd_7c9e1b3d-5a6f-4b8d-8c0e-2f4a6b8d0e1c",
-];
+] as const;
 
 for (const sceneSessionId of fingerprintSceneIds) {
   test(`binds the reset confirmation to scene ${sceneSessionId}`, async () => {

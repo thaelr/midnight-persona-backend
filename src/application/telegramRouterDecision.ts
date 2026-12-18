@@ -1083,6 +1083,7 @@ export class AccessDecisionService {
       const admittedFields = {
         ...contextFields,
         turns_today: admitted.turnsToday,
+        turn_limit: admitted.limit,
         subscription_active: admitted.subscriptionActive,
         scene_access_active: admitted.sceneAccessActive,
       };

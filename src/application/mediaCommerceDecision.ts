@@ -3654,9 +3654,6 @@ token_rows_prepared: sceneEntryRows.length,
     if (!offerId) {
       return { ...base, chat_id: chatId, reason: "subscription_offer_id_required" };
     }
-    const turnLimit = config.DAILY_FREE_LIMITS_JSON.messages;
-    const turnsToday =
-      normalizeNonNegativeInteger(input.turns_today) ?? turnLimit;
     const turnLimitResetText =
       config.TURN_LIMIT_RESET_TEXT;
     const abSelection = await resolveAbTestSelection(this.repository, 
@@ -3696,6 +3693,18 @@ token_rows_prepared: sceneEntryRows.length,
         scene_session_id: null,
       }),
     );
+    const quota = subscriptionOfferReason === "daily_turn_limit" && offerAccessStatus?.user_id
+      ? await this.repository.loadTelegramMessageQuota(offerAccessStatus.user_id, chatId)
+      : null;
+    const turnLimit = quota?.limit ?? config.DAILY_FREE_LIMITS_JSON.messages;
+    const turnsToday = quota?.fast ? quota.used : normalizeNonNegativeInteger(input.turns_today) ?? turnLimit;
+    if (quota?.fast) {
+      offerText = renderUx(offerText, {
+        turns_today: turnsToday,
+        turn_limit: turnLimit,
+        turn_limit_reset_text: turnLimitResetText,
+      });
+    }
     const subscriptionActive = offerAccessStatus?.subscription_active === true;
     const requestSceneSessionId = normalizeString(input.scene_session_id);
     const requestSceneTurnNo = normalizeNonNegativeInteger(input.scene_turn_no);
